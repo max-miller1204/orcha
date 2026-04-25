@@ -1,0 +1,30 @@
+{
+  "name": "orcha",
+  "version": "0.1.0",
+  "description": "Claude-Code-native multi-agent orchestrator with tmux-pane workers",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "orcha": "bin/orcha.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint src bin"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    ".claude/"
+  ],
+  "dependencies": {
+    "yaml": "^2.4.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.0.6",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.5.0"
+  },
+  "license": "MIT"
+}
