@@ -1,0 +1,206 @@
+# orcha — SPEC
+
+## Context
+
+`~/taskplane/` is a pi-based multi-agent orchestrator: it parses tasks, builds a dependency DAG, dispatches workers in parallel git worktrees, runs cross-model reviews, and merges into a dedicated orch branch. It works well, but it is bound to the `pi` runtime and surfaces worker progress only through a web dashboard — there is no live, terminal-native view into what each parallel worker is doing.
+
+`orcha` is a clean reimplementation of the same architectural ideas, but built natively for **Claude Code** and shipped as a Claude Code **plugin**. The single substantive UX change vs. taskplane is that parallel workers become **tmux panes that the orchestrator spawns and reaps on demand**, with a custom in-tmux dashboard that lets the user drill into any live worker via `tmux display-popup`. The web dashboard from taskplane is preserved alongside.
+
+Goal: when you fan out N parallel workers, you can see them working — not via log files, not via SSE in a browser tab, but in the same tmux session you're already in.
+
+## Scope
+
+**In scope (v1)**
+- Fresh repo at `~/orcha`, `git init`'d locally, no remote.
+- Distributed as a Claude Code plugin: `.claude/agents/orcha-*.md`, `.claude/commands/orch*.md`, plus a Node CLI (`orcha`) the slash commands shell out to.
+- Four agent roles preserved from taskplane: **worker**, **reviewer**, **merger**, **supervisor**. All four invoked as `claude -p` headless processes with role-specific system prompts.
+- Task definition format: **PROMPT.md + STATUS.md** verbatim from taskplane (lets us reuse the create-taskplane-task skill almost as-is).
+- DAG + waves + lanes orchestration with git-worktree isolation.
+- **Tmux integration**: orchestrator creates a pane per worker via `tmux split-window` at dispatch and kills it via `tmux kill-pane` at completion. A persistent dashboard pane shows a status grid (id / state / last-activity) with arrow-key navigation; pressing Enter opens the selected worker's full pane in a `tmux display-popup`.
+- Web dashboard preserved (HTTP + SSE) for batch history, DAG visualization, and merge telemetry.
+- State stored in `.claude/orcha/` inside the project: `config.json`, `batches/<id>/`, `worktrees/<lane>/`, `agents/` (role prompts), `state.json`.
+- Cross-model review: per-role model is configurable; defaults inherit from the parent Claude Code session. `/orcha-settings` first-run wizard nudges (does not force) reviewer onto a different model.
+
+**Out of scope (v1)**
+- Polyrepo support (taskplane has it; orcha v1 is monorepo-only).
+- Auto-integration into the user's working branch (`/orch-integrate` is manual only).
+- Inline `review_step` tool calls mid-worker-context (taskplane's worker-driven review). v1 does post-task review only.
+- Mail-system between agents (taskplane has a file-based mail system; orcha v1 has none — agents communicate only through STATUS.md and the orchestrator).
+- Anything that requires being *outside* tmux. Orcha hard-errors with an actionable message if `$TMUX` is unset.
+- pi compatibility / migration tooling.
+
+## Design
+
+### Components
+
+1. **`orcha` CLI** (`bin/orcha.mjs`) — `init`, `doctor`, `run`, `status`, `dashboard` subcommands. The slash commands are thin shells over these.
+2. **Plugin scaffold** (`.claude/agents/orcha-*.md` + `.claude/commands/orch*.md`) — installed into the user's project by `orcha init`.
+3. **Orchestration engine** (`src/engine/`) — parses PROMPT.md packets, builds dependency DAG, computes waves, assigns lanes, dispatches workers. Pure logic, no IO.
+4. **Worker driver** (`src/runtime/worker.ts`) — spawns `claude -p --model <id> --output-format stream-json` per role in the appropriate worktree, parses the JSON event stream, emits structured events to the orchestrator.
+5. **Tmux module** (`src/runtime/tmux.ts`) — `splitPane()`, `killPane()`, `setPaneTitle()`, `displayPopup()`, `requireTmuxSession()`. Wraps `tmux` CLI; centralizes pane lifecycle.
+6. **State store** (`src/state/`) — atomic JSON read/write for `.claude/orcha/state.json` and per-batch state. Append-only event log for the dashboards.
+7. **Dashboards** — `src/tui/dashboard.tsx` (Ink-based grid w/ arrow-key nav + Enter→popup) and `src/web/` (Express + SSE + static client, ported in spirit from taskplane's `dashboard/`).
+
+### Worker lifecycle (the core flow)
+
+```
+orchestrator.dispatch(task, lane)
+  ├─ git worktree add .claude/orcha/worktrees/<lane> <orch-branch>-<lane>
+  ├─ tmux.splitPane({ title: "<lane> · <task-slug>", cmd: "orcha-worker-runner ..." })
+  │     └─ in pane: claude -p --model <worker-model> --output-format stream-json
+  │                  --system-prompt-file .claude/agents/orcha-worker.md
+  │                  --append-system-prompt "<task-context>"
+  │                  < PROMPT.md
+  ├─ JSON-stream parser tails the pane's stdout via FIFO; updates state.json
+  │   and the dashboards. Worker is instructed to update STATUS.md after each step
+  │   (worker prompt mandates it; we do not enforce via hooks).
+  ├─ on worker exit: spawn reviewer pane (same pattern, different role prompt)
+  ├─ on reviewer APPROVE: spawn merger pane
+  ├─ on merger success: tmux.killPane(workerPane); tmux.killPane(reviewerPane); etc.
+  └─ on any failure: leave the pane open (so the user can inspect),
+                     mark task failed in state.json, surface in dashboards.
+```
+
+The supervisor is a long-lived `claude -p` session driven by `/orch` with no args (or `/orch-status`); it has read-only tool access to state.json plus the ability to invoke `orcha pause/resume/abort` via Bash. It does not get its own pane unless the user opts into one.
+
+### Tmux dashboard pane (the killer feature)
+
+A single persistent pane runs `orcha dashboard --tui` (Ink). It renders:
+
+```
+┌────────────────────────────────────────────────┐
+│ batch alpha-001 · wave 2/4 · 3 lanes active   │
+├────────────────────────────────────────────────┤
+│ ID    ROLE       STATE     LAST                │
+│ w1    worker     running   ✎ editing src/...   │
+│ w2    reviewer   thinking  ⏳                   │
+│ w3    merger     done      ✓ merged → orch     │
+│ w4    worker     blocked   ⚠ awaiting dep w2   │
+├────────────────────────────────────────────────┤
+│ ↑/↓ select  · enter: open pane  · q: quit     │
+└────────────────────────────────────────────────┘
+```
+
+Enter on a row issues `tmux display-popup -E "tmux attach-session -t <internal-session> \\; select-pane -t <pane-id>"` so the user gets a full-screen view of the live `claude -p` output. Esc closes the popup; the worker keeps running.
+
+### Configuration & roles
+
+`.claude/orcha/config.json`:
+```json
+{
+  "tasksRoot": "orcha-tasks",
+  "roles": {
+    "worker":     { "model": "inherit", "thinking": "high" },
+    "reviewer":   { "model": "inherit", "thinking": "high" },
+    "merger":     { "model": "inherit", "thinking": "off"  },
+    "supervisor": { "model": "inherit", "thinking": "high" }
+  },
+  "tmux": { "dashboardWindow": "orcha", "popupSize": "90%" },
+  "web":  { "port": 8099 }
+}
+```
+
+`"inherit"` resolves at runtime: the parent Claude Code session's `ANTHROPIC_MODEL` (or the bound model if launched via the SDK). `/orcha-settings` is a TUI editor; first run nudges the user to set reviewer to a different model.
+
+### Why the deviations from taskplane
+
+- **No mail system in v1** — STATUS.md plus the dispatcher's event log cover the coordination cases we actually need; mail can come back if a task pattern requires it.
+- **Tmux-required, not optional** — making it conditional doubles the test surface for a feature that defines the project's identity.
+- **Plugin first, CLI second** — taskplane is a `pi install`-able package; orcha leans into Claude Code's plugin model so install is `cd ~/.claude/plugins && git clone …` or equivalent.
+
+## Verification
+
+Manual smoke test (executed at end of Wave 4):
+
+1. `cd ~/orcha && npm install && npm run build`.
+2. Open a fresh project: `cd /tmp && mkdir orcha-smoke && cd orcha-smoke && git init && git commit --allow-empty -m init`.
+3. Symlink the plugin into Claude Code: `ln -s ~/orcha ~/.claude/plugins/orcha`.
+4. Inside a tmux session, run `claude` and execute `/orch-init` (which calls `orcha init`).
+5. Verify `.claude/orcha/{config.json,agents,state.json}` and an example task packet exist.
+6. Run `claude` inside the same tmux session, execute `/orch-plan all` — confirm the wave/lane preview is printed.
+7. Execute `/orch all`. Watch the orcha dashboard window get created with the status grid.
+8. Confirm: a tmux pane spawns per active worker; titles show lane+task; the dashboard grid updates as workers progress; pressing Enter on a row opens a `display-popup` showing the live `claude -p` output; the popup closes cleanly with Esc.
+9. Confirm worker → reviewer → merger transition: worker pane dies, reviewer pane appears, then merger pane appears, all visible in the grid.
+10. Open `http://localhost:8099` in a browser and confirm the web dashboard shows the same batch with DAG view + merge telemetry.
+11. After completion, `/orch-integrate` produces a clean merge from the orch branch into `main`. Re-run `/orch-status` and see the batch in history.
+12. Negative test: run `claude` outside tmux, execute `/orch all`, confirm orcha exits with `error: orcha requires an active tmux session ($TMUX is unset). Run inside tmux and try again.`
+
+## Waves
+
+### Wave 1 — Scaffold & primitives (serial foundation)
+
+Establishes the contracts that every later leaf depends on. Lands as a single commit on trunk.
+
+**Files / modules:**
+- `package.json`, `tsconfig.json`, `biome.json`, `.gitignore` (mirror taskplane's choices).
+- `bin/orcha.mjs` — CLI entry, subcommand dispatcher, no implementations yet (`init/run/dashboard/doctor/status` all stubbed to print "TODO").
+- `src/types.ts` — **interface contracts** locked here:
+  - `TaskPacket { id, slug, deps[], areaPath, promptPath, statusPath }`
+  - `BatchState { id, createdAt, waves[], laneAssignments, taskStates: Record<id, TaskState> }`
+  - `TaskState { id, role: 'worker'|'reviewer'|'merger', state: 'pending'|'running'|'thinking'|'blocked'|'review'|'merge'|'done'|'failed', lane, paneId?, lastEvent?, lastEventAt? }`
+  - `RoleConfig { model: string|'inherit', thinking: 'off'|'low'|'medium'|'high' }`
+  - `WorkerEvent` discriminated union for the JSON-stream parser output.
+- `src/state/store.ts` — atomic read/write for `.claude/orcha/state.json` and per-batch state under `.claude/orcha/batches/<id>/`. Append-only `events.ndjson` per batch.
+- `src/runtime/tmux.ts` — `requireTmuxSession()`, `splitPane({title, cmd, cwd, env}) → paneId`, `killPane(paneId)`, `setPaneTitle(paneId, title)`, `displayPopup({paneId, size}) → exitCode`. Pure wrappers around `execFile('tmux', …)`.
+- `src/runtime/worker.ts` — `spawnRole({role, model, thinking, cwd, env, prompt}) → ChildProcess` that builds the correct `claude -p --output-format stream-json …` invocation and returns the child + a parsed event iterator. Does NOT know about tmux yet — it just runs the command in the current cwd. (Tmux integration happens in Wave 3.)
+- `src/engine/dag.ts` — pure DAG: parse PROMPT.md frontmatter for deps, topological sort into waves, assign lanes round-robin within a wave. No IO.
+
+**Locked in this commit (cannot change in later waves without amendment):**
+- The `TaskPacket` / `BatchState` / `TaskState` / `WorkerEvent` shapes.
+- The env vars passed to every spawned role: `ORCHA_BATCH_ID`, `ORCHA_TASK_ID`, `ORCHA_LANE`, `ORCHA_ROLE`, `ORCHA_WORKTREE`, `ORCHA_STATUS_PATH`.
+- The on-disk layout under `.claude/orcha/`.
+- The `.claude/agents/orcha-<role>.md` frontmatter shape (Claude Code subagent format).
+
+### Wave 2 — Agent prompts + slash commands (parallel leaves)
+
+All four agent prompt files are independent text artifacts; each slash command file is a small markdown packet. Fan out aggressively.
+
+| Branch | Scope | Done-when |
+|---|---|---|
+| `swarm/orcha-wave-2-agent-worker` | `.claude/agents/orcha-worker.md`: system prompt that instructs the worker to read PROMPT.md, update STATUS.md after each step, commit at step boundaries, and exit cleanly when STATUS.md says done. | File exists, frontmatter matches Wave-1 contract, manual `claude -p --append-system-prompt "@.claude/agents/orcha-worker.md" --output-format stream-json` against the EXAMPLE-001 task makes meaningful progress. |
+| `swarm/orcha-wave-2-agent-reviewer` | `.claude/agents/orcha-reviewer.md`: reviewer prompt that reads STATUS.md + diff, returns one of APPROVE / REVISE(reason) / REJECT(reason). | File exists, manual run on a synthetic completed worktree returns a parseable verdict. |
+| `swarm/orcha-wave-2-agent-merger` | `.claude/agents/orcha-merger.md`: merger prompt that fast-forwards or rebases the lane branch onto the orch branch and resolves trivial conflicts. | File exists, manual run on a synthetic 2-lane batch produces a clean merge. |
+| `swarm/orcha-wave-2-agent-supervisor` | `.claude/agents/orcha-supervisor.md`: supervisor prompt with read-only access to state.json, can invoke `orcha pause/resume/abort` via Bash. | File exists, `claude -p` with this prompt against a running batch state produces sensible status text. |
+| `swarm/orcha-wave-2-commands` | `.claude/commands/orch.md`, `orch-plan.md`, `orch-status.md`, `orch-pause.md`, `orch-resume.md`, `orch-abort.md`, `orch-deps.md`, `orch-sessions.md`, `orch-integrate.md`, `orcha-settings.md`. Each shells out to the matching `orcha <subcommand>`. | All files exist; `claude` lists them under `/orch*`; each invocation prints the correct `TODO` from the Wave-1 stub CLI. |
+
+Intra-wave sequencing: none. All five branches independent.
+
+### Wave 3 — Orchestration engine + CLI + dashboards (parallel leaves)
+
+Each leaf depends only on Wave 1 contracts.
+
+| Branch | Scope | Done-when |
+|---|---|---|
+| `swarm/orcha-wave-3-engine` | `src/engine/orchestrator.ts`: the dispatch loop. Picks ready tasks, assigns lanes, calls `tmux.splitPane()` + `worker.spawnRole()`, parses events, updates state, transitions task state machine through worker→reviewer→merger. Includes pause/resume/abort signals via FIFO at `.claude/orcha/control.fifo`. | `orcha run --dry-run path/to/EXAMPLE-001` prints the planned wave/lane plan; `orcha run path/to/EXAMPLE-001` actually runs it and produces a merged commit on the orch branch. |
+| `swarm/orcha-wave-3-cli` | `bin/orcha.mjs`: implement `init` (scaffold .claude/orcha/), `doctor` (check tmux+claude+git versions, validate config), `status` (pretty-print current batch state). | `orcha init` in a fresh repo produces a green `orcha doctor` run with example task. |
+| `swarm/orcha-wave-3-tui-dashboard` | `src/tui/dashboard.tsx` (Ink), entry: `orcha dashboard --tui`. Reads `.claude/orcha/batches/<id>/events.ndjson`, renders the status grid, handles ↑/↓/Enter/q. Enter shells out to `tmux display-popup -E …`. | Spawned via `orcha dashboard --tui` against a running batch, navigates rows with arrow keys, opens a popup over the right pane on Enter. |
+| `swarm/orcha-wave-3-web-dashboard` | `src/web/server.ts` (Express + SSE) + `src/web/client/` (vanilla TS or React, port whichever is lighter from taskplane's). DAG view, lane progress, merge telemetry, batch history. | `orcha dashboard` (no `--tui`) launches HTTP on configured port; loading `/` shows the running batch, EventSource updates live. |
+
+Intra-wave sequencing: dashboards (TUI + web) and CLI both consume engine state but only via the file contracts from Wave 1, so they can be developed against fixture state.json files in parallel with the engine.
+
+### Wave 4 — Integration + docs (serial)
+
+Single branch `swarm/orcha-wave-4-integration`:
+- End-to-end smoke per the **Verification** section above.
+- Bug-fixes uncovered during smoke.
+- `README.md`, `docs/install.md`, `docs/architecture.md`, port `AGENTS.md` from taskplane and adapt.
+- `orcha doctor` polish.
+
+Done-when: every step of the Verification section passes from a clean clone of `~/orcha`.
+
+## Execution
+
+Delivery mode: solo-local
+PR unit: wave
+Base strategy: stack-on-previous-wave
+Branch naming: swarm/orcha-wave-{n}-{leaf-slug}
+
+## Critical files (for executors)
+
+- `~/taskplane/README.md`, `~/taskplane/AGENTS.md`, `~/taskplane/bin/taskplane.mjs`, `~/taskplane/control.ts` — reference implementation; consult for conventions but do not copy code.
+- `~/taskplane/dashboard/` — port spirit, not bytes, into `src/web/`.
+- `~/taskplane/skills/create-taskplane-task/` — task packet format (PROMPT.md/STATUS.md) reused verbatim.
+
+## Next step
+
+Run `/swarm` against this spec to execute Wave 1, then Wave 2, etc.
