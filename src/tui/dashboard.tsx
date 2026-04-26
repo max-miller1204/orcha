@@ -96,6 +96,12 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 	const [eventsByTask, setEventsByTask] = useState<
 		Record<string, { text: string; ts: string }>
 	>({});
+	// In-flight review_step calls per task. Set when a tool_use(review_step)
+	// event arrives, cleared when its matching tool_result(review_step) does.
+	// `null` means no review currently in flight for that task.
+	const [activeReviewByTask, setActiveReviewByTask] = useState<
+		Record<string, string | null>
+	>({});
 	const [selectedIdx, setSelectedIdx] = useState(0);
 	const [status, setStatus] = useState<string>("");
 
@@ -146,17 +152,26 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 				const lines = buf.split("\n");
 				buf = lines.pop() ?? "";
 				const updates: Record<string, { text: string; ts: string }> = {};
+				const reviewUpdates: Record<string, string | null> = {};
 				for (const line of lines) {
 					if (!line) continue;
 					try {
 						const ev = JSON.parse(line) as WorkerEvent;
 						updates[ev.taskId] = { text: eventSummary(ev), ts: ev.ts };
+						if (ev.type === "tool_use" && ev.tool === "review_step") {
+							reviewUpdates[ev.taskId] = ev.summary ?? "in flight";
+						} else if (ev.type === "tool_result" && ev.tool === "review_step") {
+							reviewUpdates[ev.taskId] = null;
+						}
 					} catch {
 						/* skip malformed line */
 					}
 				}
 				if (!cancelled && Object.keys(updates).length > 0) {
 					setEventsByTask((prev) => ({ ...prev, ...updates }));
+				}
+				if (!cancelled && Object.keys(reviewUpdates).length > 0) {
+					setActiveReviewByTask((prev) => ({ ...prev, ...reviewUpdates }));
 				}
 			} catch {
 				/* ignore */
@@ -243,11 +258,21 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 					const last = ev?.text ?? t.lastEvent ?? "";
 					const selected = i === selectedIdx;
 					const text = `${pad(t.id, 8)}${pad(t.role, 11)}${pad(t.state, 11)}${last}`;
+					const activeReview = activeReviewByTask[t.id];
 					return (
-						<Box key={t.id}>
-							<Text inverse={selected} color={selected ? undefined : stateColor(t.state)}>
-								{text}
-							</Text>
+						<Box key={t.id} flexDirection="column">
+							<Box>
+								<Text inverse={selected} color={selected ? undefined : stateColor(t.state)}>
+									{text}
+								</Text>
+							</Box>
+							{activeReview ? (
+								<Box>
+									<Text color="blue" dimColor>
+										{`   ↳ review: ${activeReview}`}
+									</Text>
+								</Box>
+							) : null}
 						</Box>
 					);
 				})
