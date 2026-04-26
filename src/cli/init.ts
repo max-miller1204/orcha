@@ -38,15 +38,24 @@ const EXAMPLE_PROMPT = `---
 id: EXAMPLE-001
 slug: example-hello
 deps: []
+area: src/example
 ---
-# Example task: print hello
+# Example task: write hello
 
 This is a placeholder PROMPT.md so \`orcha doctor\` and the orchestrator have
-something concrete to point at after \`orcha init\`. Replace with a real task
-packet (see SPEC.md → "Task definition format") when you're ready to run.
+something concrete to point at after \`orcha init\`. The task is intentionally
+small but exercises the full pipeline (worker writes a file → reviewer checks
+it → merger merges the lane commit). Replace with a real task packet (see
+SPEC.md → "Task definition format") when you're ready to run.
+
+## Goal
+Create the file \`src/example/hello.txt\` containing exactly the line
+\`hello from orcha\` (with a trailing newline). Commit it.
 
 ## Done when
-- A line containing "hello, orcha" is appended to STATUS.md.
+- [ ] \`src/example/hello.txt\` exists with the expected content.
+- [ ] The change is committed on the lane branch.
+- [ ] STATUS.md records the step.
 `;
 
 const EXAMPLE_STATUS = `# STATUS — EXAMPLE-001
