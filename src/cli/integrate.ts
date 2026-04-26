@@ -21,28 +21,50 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { integrateBatch } from "../engine/integrate.js";
 import { batchStatePath, readTopLevelState } from "../state/store.js";
-import type { BatchState, RepoBatchState } from "../types.js";
+import type { BatchState, IntegrationMode, RepoBatchState } from "../types.js";
 import { flagValue, hasFlag } from "./_shared/args.js";
 
 const execFileAsync = promisify(execFile);
 
 interface ParsedArgs {
 	batch?: string;
+	mode?: IntegrationMode;
 	rebase: boolean;
 	help: boolean;
 }
 
+const VALID_MODES: readonly IntegrationMode[] = ["manual", "ff-only", "merge", "rebase", "pr"];
+
 function parseArgs(args: string[]): ParsedArgs {
+	const modeRaw = flagValue(args, "--mode");
+	let mode: IntegrationMode | undefined;
+	if (modeRaw !== undefined) {
+		if (!(VALID_MODES as readonly string[]).includes(modeRaw)) {
+			throw new Error(
+				`orcha integrate: invalid --mode "${modeRaw}" (expected one of ${VALID_MODES.join(", ")})`,
+			);
+		}
+		mode = modeRaw as IntegrationMode;
+	}
 	return {
 		batch: flagValue(args, "--batch"),
+		mode,
 		rebase: hasFlag(args, "--rebase"),
 		help: hasFlag(args, "-h", "--help"),
 	};
 }
 
 export async function main(args: string[]): Promise<number> {
-	const parsed = parseArgs(args);
+	let parsed: ParsedArgs;
+	try {
+		parsed = parseArgs(args);
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		console.error(msg);
+		return 2;
+	}
 	if (parsed.help) {
 		console.log(usage());
 		return 0;
@@ -66,6 +88,13 @@ export async function main(args: string[]): Promise<number> {
 			"orcha integrate: no batch id (none recorded in .claude/orcha/state.json; pass --batch <id>).",
 		);
 		return 1;
+	}
+
+	// --mode <m> opts in to the v2 integrateBatch path (engine/integrate.ts),
+	// which itself iterates batchState.repos and supports the four real modes.
+	// No-flag default keeps the v1 per-repo FF/rebase iteration below.
+	if (parsed.mode !== undefined) {
+		return await runViaIntegrateBatch(batchId, parsed.mode, projectRoot);
 	}
 
 	const targets = await resolveIntegrationTargets(projectRoot, batchId);
@@ -197,10 +226,15 @@ async function integrateOne(target: IntegrationTarget, rebase: boolean): Promise
 
 function usage(): string {
 	return [
-		"Usage: orcha integrate [--batch <id>] [--rebase]",
+		"Usage: orcha integrate [--batch <id>] [--mode <ff-only|merge|rebase|pr>] [--rebase]",
 		"",
-		"Merge the orch branch (orcha/<batchId>) into the currently checked-out branch.",
-		"Defaults to a fast-forward; pass --rebase to rebase non-FF history onto it.",
+		"Default (no flag): fast-forward the orch branch (orcha/<batchId>) into the",
+		"currently checked-out branch. --rebase rebases the working branch onto orch.",
+		"",
+		"--mode routes through the v2 integrateBatch path: it iterates configured",
+		"repos, checks out each repo's baseBranch (or orchBranch for rebase), and",
+		"folds in orcha/<batchId>. --mode pr pushes and opens a PR via `gh`.",
+		"",
 		"With no --batch, uses currentBatchId from .claude/orcha/state.json.",
 		"",
 		"Polyrepo batches (state.json carries a multi-entry `repos` map) iterate",
@@ -208,6 +242,22 @@ function usage(): string {
 		"",
 		"Aborts cleanly on conflict — orcha never auto-resolves merges.",
 	].join("\n");
+}
+
+async function runViaIntegrateBatch(
+	batchId: string,
+	mode: IntegrationMode,
+	projectRoot: string,
+): Promise<number> {
+	console.log(`orcha integrate: batch ${batchId} mode=${mode}`);
+	const result = await integrateBatch(batchId, mode, { projectRoot });
+	const line = `result: ${result.result}${result.detail ? ` — ${result.detail}` : ""}`;
+	if (result.result === "ok") {
+		console.log(line);
+		return 0;
+	}
+	console.error(line);
+	return 1;
 }
 
 async function git(cwd: string, args: string[]): Promise<string> {
