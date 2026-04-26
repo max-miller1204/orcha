@@ -264,13 +264,13 @@ export function validateNoCrossRepoDeps(
 }
 
 /**
- * Group packets by repo. Wave 5 stub: returns a single-entry Map keyed by
- * `defaultRepo` containing all packets — preserves v1 behavior. Wave 6 leaf
- * 6a replaces the body with a real per-repo partition.
+ * Group packets by repo. Each packet's repo is `repoOf(p, defaultRepo)`, so
+ * packets without a `repo` frontmatter land in the `defaultRepo` bucket and
+ * v1 monorepo batches collapse to a single-entry Map keyed by `defaultRepo`.
  *
  * Iteration order of the returned Map is deterministic: repos are sorted
  * lexicographically (so lane numbers assigned across the partition are
- * reproducible).
+ * reproducible). Empty input yields an empty Map.
  */
 export function partitionByRepo(
 	packets: TaskPacket[],
