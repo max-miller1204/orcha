@@ -8,12 +8,21 @@
  * orch branch. On any conflict it aborts cleanly and prints a remediation
  * hint — orcha v1 does not auto-resolve.
  *
+ * v2 polyrepo: when the batch's state.json has a `repos` map with more than
+ * the implicit single `default` entry pointing to the project root, integrate
+ * iterates each repo and runs the same FF/rebase logic in that repo's path.
+ * v1 single-repo behavior is preserved when state lacks `repos` or when it
+ * contains exactly one entry that resolves to the project root.
+ *
  * Locked signature (Wave 3 scaffold): `main(args: string[]): Promise<number>`.
  */
 
 import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import * as path from "node:path";
 import { promisify } from "node:util";
-import { readTopLevelState } from "../state/store.js";
+import { batchStatePath, readTopLevelState } from "../state/store.js";
+import type { BatchState, RepoBatchState } from "../types.js";
 import { flagValue, hasFlag } from "./_shared/args.js";
 
 const execFileAsync = promisify(execFile);
@@ -59,51 +68,131 @@ export async function main(args: string[]): Promise<number> {
 		return 1;
 	}
 
-	const orchBranch = `orcha/${batchId}`;
+	const targets = await resolveIntegrationTargets(projectRoot, batchId);
+	if (targets === null) return 1;
 
-	if (!(await branchExists(projectRoot, orchBranch))) {
+	let failures = 0;
+	for (const target of targets) {
+		const ok = await integrateOne(target, parsed.rebase);
+		if (!ok) failures += 1;
+	}
+	return failures === 0 ? 0 : 1;
+}
+
+interface IntegrationTarget {
+	repoName?: string; // omitted in the implicit-default v1 path
+	cwd: string;
+	orchBranch: string;
+}
+
+async function resolveIntegrationTargets(
+	projectRoot: string,
+	batchId: string,
+): Promise<IntegrationTarget[] | null> {
+	// Try to read a v2 batch state — if `repos` is present and is anything
+	// other than a single implicit-default entry pointing to projectRoot, fan
+	// out per repo. Otherwise (no state file, no `repos`, or only the default)
+	// fall back to v1 single-repo integration in projectRoot.
+	const fallback: IntegrationTarget = {
+		cwd: projectRoot,
+		orchBranch: `orcha/${batchId}`,
+	};
+
+	let state: BatchState | undefined;
+	try {
+		const raw = await fs.readFile(batchStatePath(projectRoot, batchId), "utf8");
+		state = JSON.parse(raw) as BatchState;
+	} catch {
+		// No batch state on disk — preserve v1 behavior.
+		return [fallback];
+	}
+
+	const repos = state.repos;
+	if (!repos || Object.keys(repos).length === 0) return [fallback];
+
+	const entries = Object.entries(repos);
+	const onlyDefault =
+		entries.length === 1 &&
+		entries[0][0] === "default" &&
+		path.resolve(entries[0][1].path) === path.resolve(projectRoot);
+	if (onlyDefault) return [fallback];
+
+	const targets: IntegrationTarget[] = [];
+	for (const [name, rs] of entries) {
+		const target = await buildTarget(name, rs, projectRoot);
+		if (!target) return null;
+		targets.push(target);
+	}
+	return targets;
+}
+
+async function buildTarget(
+	repoName: string,
+	rs: RepoBatchState,
+	projectRoot: string,
+): Promise<IntegrationTarget | null> {
+	const cwd = path.isAbsolute(rs.path) ? rs.path : path.resolve(projectRoot, rs.path);
+	try {
+		await fs.access(cwd);
+	} catch {
 		console.error(
-			`orcha integrate: orch branch ${orchBranch} not found. ` +
+			`orcha integrate: repo "${repoName}" path ${cwd} not accessible (was the repo moved?).`,
+		);
+		return null;
+	}
+	return { repoName, cwd, orchBranch: rs.orchBranch };
+}
+
+async function integrateOne(target: IntegrationTarget, rebase: boolean): Promise<boolean> {
+	const label = target.repoName ? `[${target.repoName}] ` : "";
+
+	if (!(await branchExists(target.cwd, target.orchBranch))) {
+		console.error(
+			`orcha integrate: ${label}orch branch ${target.orchBranch} not found in ${target.cwd}. ` +
 				"Was this batch run with `orcha run` (not --dry-run)?",
 		);
-		return 1;
+		return false;
 	}
 
-	const workingBranch = await currentBranch(projectRoot);
+	const workingBranch = await currentBranch(target.cwd);
 	if (!workingBranch) {
 		console.error(
-			"orcha integrate: HEAD is detached. Check out a working branch (e.g. `git switch main`) and re-run.",
+			`orcha integrate: ${label}HEAD is detached in ${target.cwd}. ` +
+				"Check out a working branch (e.g. `git switch main`) and re-run.",
 		);
-		return 1;
+		return false;
 	}
-	if (workingBranch === orchBranch) {
+	if (workingBranch === target.orchBranch) {
 		console.error(
-			`orcha integrate: already on the orch branch ${orchBranch}. ` +
+			`orcha integrate: ${label}already on the orch branch ${target.orchBranch} in ${target.cwd}. ` +
 				"Switch to your working branch (e.g. `git switch main`) and re-run.",
 		);
-		return 1;
+		return false;
 	}
 
-	if (await hasUncommittedChanges(projectRoot)) {
+	if (await hasUncommittedChanges(target.cwd)) {
 		console.error(
-			"orcha integrate: working tree has uncommitted changes. Commit or stash before integrating.",
+			`orcha integrate: ${label}working tree has uncommitted changes in ${target.cwd}. ` +
+				"Commit or stash before integrating.",
 		);
-		return 1;
+		return false;
 	}
 
-	console.log(`orcha integrate: ${orchBranch} → ${workingBranch} (${parsed.rebase ? "rebase" : "ff-only"})`);
+	console.log(
+		`orcha integrate: ${label}${target.orchBranch} → ${workingBranch} (${rebase ? "rebase" : "ff-only"})`,
+	);
 
-	if (parsed.rebase) {
-		const ok = await tryRebase(projectRoot, orchBranch);
-		if (!ok) return 1;
+	if (rebase) {
+		const ok = await tryRebase(target.cwd, target.orchBranch, label);
+		if (!ok) return false;
 	} else {
-		const ok = await tryFastForward(projectRoot, orchBranch, workingBranch);
-		if (!ok) return 1;
+		const ok = await tryFastForward(target.cwd, target.orchBranch, workingBranch, label);
+		if (!ok) return false;
 	}
 
-	const head = (await git(projectRoot, ["rev-parse", "--short", "HEAD"])).trim();
-	console.log(`orcha integrate: ${workingBranch} now at ${head}`);
-	return 0;
+	const head = (await git(target.cwd, ["rev-parse", "--short", "HEAD"])).trim();
+	console.log(`orcha integrate: ${label}${workingBranch} now at ${head}`);
+	return true;
 }
 
 function usage(): string {
@@ -113,6 +202,9 @@ function usage(): string {
 		"Merge the orch branch (orcha/<batchId>) into the currently checked-out branch.",
 		"Defaults to a fast-forward; pass --rebase to rebase non-FF history onto it.",
 		"With no --batch, uses currentBatchId from .claude/orcha/state.json.",
+		"",
+		"Polyrepo batches (state.json carries a multi-entry `repos` map) iterate",
+		"each repo and run the same FF/rebase logic per repo path.",
 		"",
 		"Aborts cleanly on conflict — orcha never auto-resolves merges.",
 	].join("\n");
@@ -158,12 +250,13 @@ async function tryFastForward(
 	cwd: string,
 	orchBranch: string,
 	workingBranch: string,
+	label: string,
 ): Promise<boolean> {
 	const r = await gitTry(cwd, ["merge", "--ff-only", orchBranch]);
 	if (r.ok) return true;
 	const stderr = r.stderr.trim();
 	console.error(
-		`orcha integrate: fast-forward failed — ${workingBranch} has commits not on ${orchBranch}.`,
+		`orcha integrate: ${label}fast-forward failed — ${workingBranch} has commits not on ${orchBranch}.`,
 	);
 	if (stderr) console.error(stderr);
 	console.error(
@@ -173,14 +266,14 @@ async function tryFastForward(
 	return false;
 }
 
-async function tryRebase(cwd: string, orchBranch: string): Promise<boolean> {
+async function tryRebase(cwd: string, orchBranch: string, label: string): Promise<boolean> {
 	const r = await gitTry(cwd, ["rebase", orchBranch]);
 	if (r.ok) return true;
 	// Conflict — leave nothing half-applied. `git rebase --abort` is a no-op
 	// if there's nothing in progress, so it's safe to call unconditionally.
 	await gitTry(cwd, ["rebase", "--abort"]);
 	console.error(
-		`orcha integrate: rebase onto ${orchBranch} hit a conflict — aborted to keep the working tree clean.`,
+		`orcha integrate: ${label}rebase onto ${orchBranch} hit a conflict — aborted to keep the working tree clean.`,
 	);
 	const stderr = r.stderr.trim();
 	if (stderr) console.error(stderr);
