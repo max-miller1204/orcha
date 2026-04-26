@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>orcha — web dashboard</title>
+		<link rel="stylesheet" href="./styles.css" />
+	</head>
+	<body>
+		<aside id="history">
+			<h2>Batches</h2>
+			<ul id="history-list"></ul>
+		</aside>
+		<main>
+			<header id="header">
+				<div class="title">
+					<span class="brand">orcha</span>
+					<span id="batch-id" class="batch-id">—</span>
+				</div>
+				<div class="meta">
+					<span id="wave-progress">wave —/—</span>
+					<span id="task-counts" class="counts"></span>
+				</div>
+			</header>
+
+			<section id="dag-section">
+				<h3>DAG · waves × lanes</h3>
+				<div id="dag" class="dag"></div>
+			</section>
+
+			<section id="tasks-section">
+				<h3>Tasks</h3>
+				<table id="tasks-table">
+					<thead>
+						<tr>
+							<th>ID</th>
+							<th>ROLE</th>
+							<th>STATE</th>
+							<th>LANE</th>
+							<th>LAST EVENT</th>
+							<th>UPDATED</th>
+						</tr>
+					</thead>
+					<tbody id="tasks-body"></tbody>
+				</table>
+			</section>
+
+			<footer id="footer">
+				<span id="connection" class="conn-disconnected">disconnected</span>
+				<span id="hint">live updates via SSE</span>
+			</footer>
+		</main>
+		<script type="module" src="./app.js"></script>
+	</body>
+</html>
