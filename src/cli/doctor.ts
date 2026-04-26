@@ -19,6 +19,8 @@ import {
 import { hasFlag } from "./_shared/args.js";
 import { pluginRepoRoot } from "./_shared/paths.js";
 
+const MIN_NODE_MAJOR = 22;
+
 const execFileAsync = promisify(execFile);
 
 type Status = "ok" | "warn" | "fail";
@@ -39,6 +41,7 @@ export async function main(args: string[]): Promise<number> {
 
 	const cwd = process.cwd();
 	const checks: { name: string; result: CheckResult; required: boolean }[] = [
+		{ name: "node >= 22", result: checkNodeVersion(), required: true },
 		{ name: "tmux on PATH", result: await checkBinary("tmux", ["-V"]), required: true },
 		{ name: "inside tmux session", result: checkTmuxEnv(), required: false },
 		{ name: "claude on PATH", result: await checkBinary("claude", ["--version"]), required: true },
@@ -47,6 +50,7 @@ export async function main(args: string[]): Promise<number> {
 		{ name: ".claude/orcha/config.json", result: await checkConfig(cwd), required: true },
 		{ name: "example task packet", result: await checkExamplePacket(cwd), required: true },
 		{ name: "agent prompts", result: await checkAgentPrompts(cwd), required: false },
+		{ name: "build artifacts (dist/)", result: await checkBuildArtifacts(), required: false },
 	];
 
 	let nameWidth = 0;
@@ -72,6 +76,32 @@ export async function main(args: string[]): Promise<number> {
 }
 
 // ---------- Individual checks ----------
+
+function checkNodeVersion(): CheckResult {
+	const v = process.versions.node;
+	const major = Number.parseInt(v.split(".")[0] ?? "0", 10);
+	if (major >= MIN_NODE_MAJOR) return { status: "ok", summary: `v${v}` };
+	return {
+		status: "fail",
+		summary: `v${v} (need ≥${MIN_NODE_MAJOR})`,
+		hint: `upgrade Node — engines.node in package.json requires >=${MIN_NODE_MAJOR}.0.0`,
+	};
+}
+
+async function checkBuildArtifacts(): Promise<CheckResult> {
+	const repo = pluginRepoRoot(import.meta.url);
+	const distEntry = path.join(repo, "dist", "cli", "run.js");
+	try {
+		await fs.access(distEntry);
+		return { status: "ok", summary: `dist/ present at ${path.relative(repo, path.dirname(distEntry))}/` };
+	} catch {
+		return {
+			status: "warn",
+			summary: "dist/ missing (running from source via tsx)",
+			hint: "run `npm run build` for faster startup once you're past dev",
+		};
+	}
+}
 
 async function checkBinary(bin: string, versionArgs: string[]): Promise<CheckResult> {
 	try {
