@@ -27,6 +27,7 @@ import {
 	validateNoCrossRepoDeps,
 } from "./dag.js";
 import { type ControlChannel, openControlChannel, waitWhilePaused } from "./control.js";
+import { integrateBatch } from "./integrate.js";
 import {
 	appendEvent,
 	batchDir,
@@ -182,6 +183,39 @@ export async function runOrchestrator(
 
 	const failedCount = Object.values(state.taskStates).filter((t) => t.state === "failed").length;
 	const exitCode = failedCount > 0 || control.aborted ? 1 : 0;
+
+	// Terminal hook: if the batch completed cleanly and the user opted into
+	// auto-integration, fold the orch branch back into base before returning.
+	// Manual mode (the default) is a no-op — the user runs `orcha integrate`.
+	// On any failure here the orch branch survives so the user can recover via
+	// `orcha integrate --mode <m>` manually.
+	const integrationMode = config.integration?.mode ?? "manual";
+	if (exitCode === 0 && integrationMode !== "manual") {
+		try {
+			const result = await integrateBatch(batchId, integrationMode, {
+				projectRoot,
+				batchState: state,
+				remote: config.integration?.remote,
+				prBase: config.integration?.prBase,
+			});
+			state.integrationState = {
+				mode: result.mode,
+				attemptedAt: new Date().toISOString(),
+				result: result.result,
+				detail: result.detail,
+			};
+		} catch (err: unknown) {
+			const msg = err instanceof Error ? err.message : String(err);
+			state.integrationState = {
+				mode: integrationMode,
+				attemptedAt: new Date().toISOString(),
+				result: "failed",
+				detail: `integrateBatch threw: ${msg}`,
+			};
+		}
+		await writeBatchState(projectRoot, state);
+	}
+
 	return { batchId, exitCode, finalState: state };
 }
 
