@@ -15,8 +15,9 @@
     "noUnusedParameters": false,
     "exactOptionalPropertyTypes": false,
     "noImplicitOverride": true,
-    "useUnknownInCatchVariables": true
+    "useUnknownInCatchVariables": true,
+    "jsx": "react-jsx"
   },
-  "include": ["src/**/*.ts", "bin/**/*.mjs"],
+  "include": ["src/**/*.ts", "src/**/*.tsx", "bin/**/*.mjs"],
   "exclude": ["node_modules", "dist", ".claude/orcha/worktrees"]
 }

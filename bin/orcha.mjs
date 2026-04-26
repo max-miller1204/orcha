@@ -2,10 +2,28 @@
 /**
  * orcha CLI — subcommand dispatcher.
  *
- * v1 stubs for every subcommand the spec promises. Real implementations land
- * in Wave 3 (`init`, `doctor`, `status` in the CLI chunk; `run` and
- * `dashboard` in the engine and dashboard chunks).
+ * Each subcommand lives in `src/cli/<name>.ts` (compiled or via tsx-style
+ * runtime). The dispatcher lazy-imports only the subcommand the user asked
+ * for so adding a new dependency to one subcommand does not slow startup of
+ * unrelated ones.
+ *
+ * Each subcommand module exports `main(args: string[]): Promise<number>`
+ * (locked in the Wave 3 scaffold; chunks must respect this signature).
  */
+
+import { register } from "node:module";
+import { pathToFileURL } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Register tsx so the dispatcher can lazy-import .ts subcommand modules from
+// src/cli/ without a build step. Falls back to dist/ silently if tsx is not
+// installed (production install).
+try {
+	register("tsx/esm", import.meta.url);
+} catch {
+	// tsx unavailable — dist/ build is required for runtime execution
+}
 
 const SUBCOMMANDS = {
 	init: "Scaffold .claude/orcha/{config.json,agents,...} in the current project",
@@ -34,13 +52,12 @@ function usage() {
 	return lines.join("\n");
 }
 
-function todo(name) {
-	console.log(`TODO: orcha ${name} (Wave 3)`);
-	process.exit(0);
-}
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(here, "..");
 
 const args = process.argv.slice(2);
 const sub = args[0];
+const rest = args.slice(1);
 
 if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
 	console.log(usage());
@@ -60,4 +77,31 @@ if (!(sub in SUBCOMMANDS)) {
 	process.exit(1);
 }
 
-todo(sub);
+// Lazy-import the subcommand module. Source lives at src/cli/<sub>.ts; once
+// compiled to dist/, the same path resolves under dist/cli/<sub>.js. The
+// dispatcher tries both so it works pre- and post-build.
+async function loadSubcommand(name) {
+	const candidates = [
+		resolve(repoRoot, "dist", "cli", `${name}.js`),
+		resolve(repoRoot, "src", "cli", `${name}.ts`),
+		resolve(repoRoot, "src", "cli", `${name}.tsx`),
+	];
+	for (const p of candidates) {
+		try {
+			return await import(pathToFileURL(p).href);
+		} catch (err) {
+			if (err && err.code === "ERR_MODULE_NOT_FOUND") continue;
+			if (err && err.code === "ERR_UNKNOWN_FILE_EXTENSION") continue;
+			throw err;
+		}
+	}
+	throw new Error(`orcha: subcommand "${name}" has no implementation module yet`);
+}
+
+const mod = await loadSubcommand(sub);
+if (typeof mod.main !== "function") {
+	console.error(`orcha: subcommand "${sub}" module is missing exported main(args)`);
+	process.exit(2);
+}
+const exitCode = await mod.main(rest);
+process.exit(typeof exitCode === "number" ? exitCode : 0);
