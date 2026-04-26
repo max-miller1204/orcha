@@ -6,8 +6,8 @@ style: each step lists the setup, the command, the observed output, and
 pass / partial / skip with a reason.
 
 Smoke executed 2026-04-25 from branch `swarm/orcha-wave-7-integration`
-(`/Users/max/orcha--swarm/orcha-wave-7-integration`). All commands run
-through `node $ORCHA …` where `ORCHA=/Users/max/orcha--swarm/orcha-wave-7-integration/bin/orcha.mjs`.
+(checked out at `<orcha-source-root>`). All commands run through
+`node $ORCHA …` where `ORCHA=<orcha-source-root>/bin/orcha.mjs`.
 
 Live `orcha run` (steps 1, 2, 3, 5 happy path) requires Claude API budget
 and is verified at the fixture level here, mirroring the Wave 4 / Wave 6
