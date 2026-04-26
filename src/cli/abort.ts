@@ -1,12 +1,22 @@
 /**
- * `orcha abort [--hard]` — write an `abort` (or `abort --hard`) control message
- * to the engine FIFO.
+ * `orcha abort [--hard]` — write an abort line to the engine's control FIFO.
  *
- * Locked signature (Wave 3 scaffold): `main(args: string[]): Promise<number>`.
- * The Wave 3 engine chunk fills in the implementation.
+ * Locked signature: `main(args: string[]): Promise<number>`.
  */
+
+import { writeControlCommand } from "../engine/control.js";
+import { controlFifoPath } from "../state/store.js";
+import { reportControlError } from "./pause.js";
+
 export async function main(args: string[]): Promise<number> {
-	void args;
-	console.log("TODO: orcha abort (Wave 3 — engine chunk)");
-	return 0;
+	const hard = args.includes("--hard");
+	try {
+		await writeControlCommand(
+			controlFifoPath(process.cwd()),
+			hard ? "abort --hard" : "abort",
+		);
+		return 0;
+	} catch (err) {
+		return reportControlError(err, "abort");
+	}
 }

@@ -1,11 +1,19 @@
 /**
- * `orcha resume` — write a `resume` control message to the engine FIFO.
+ * `orcha resume` — write a `resume` line to the engine's control FIFO.
  *
- * Locked signature (Wave 3 scaffold): `main(args: string[]): Promise<number>`.
- * The Wave 3 engine chunk fills in the implementation.
+ * Locked signature: `main(args: string[]): Promise<number>`.
  */
+
+import { writeControlCommand } from "../engine/control.js";
+import { controlFifoPath } from "../state/store.js";
+import { reportControlError } from "./pause.js";
+
 export async function main(args: string[]): Promise<number> {
 	void args;
-	console.log("TODO: orcha resume (Wave 3 — engine chunk)");
-	return 0;
+	try {
+		await writeControlCommand(controlFifoPath(process.cwd()), "resume");
+		return 0;
+	} catch (err) {
+		return reportControlError(err, "resume");
+	}
 }

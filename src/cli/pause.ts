@@ -1,12 +1,29 @@
 /**
- * `orcha pause` — write a `pause` control message to the engine FIFO.
+ * `orcha pause` — write a `pause` line to the engine's control FIFO.
  *
- * Locked signature (Wave 3 scaffold): `main(args: string[]): Promise<number>`.
- * The Wave 3 engine chunk fills in the implementation alongside the FIFO
- * protocol it defines in `src/engine/orchestrator.ts`.
+ * Locked signature: `main(args: string[]): Promise<number>`.
  */
+
+import { writeControlCommand } from "../engine/control.js";
+import { controlFifoPath } from "../state/store.js";
+
 export async function main(args: string[]): Promise<number> {
 	void args;
-	console.log("TODO: orcha pause (Wave 3 — engine chunk)");
-	return 0;
+	try {
+		await writeControlCommand(controlFifoPath(process.cwd()), "pause");
+		return 0;
+	} catch (err) {
+		return reportControlError(err, "pause");
+	}
+}
+
+export function reportControlError(err: unknown, cmd: string): number {
+	const code = (err as { code?: string })?.code;
+	if (code === "ENOENT" || code === "ENXIO" || code === "ENOTFIFO") {
+		console.error(`orcha ${cmd}: no active batch (control FIFO missing)`);
+		return 1;
+	}
+	const msg = err instanceof Error ? err.message : String(err);
+	console.error(`orcha ${cmd}: ${msg}`);
+	return 1;
 }
