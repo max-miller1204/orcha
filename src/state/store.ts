@@ -16,7 +16,7 @@
 
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
-import type { BatchState, OrchaConfig, WorkerEvent } from "../types.js";
+import type { BatchState, OrchaConfig, ReviewType, WorkerEvent } from "../types.js";
 
 // ---------- Path helpers ----------
 
@@ -60,8 +60,101 @@ export function laneWorktreeDir(projectRoot: string, lane: number): string {
 	return path.join(worktreesDir(projectRoot), `lane-${lane}`);
 }
 
+/**
+ * v2 polyrepo: per-repo lane worktree directory. Wave 6 leaf 6a switches the
+ * orchestrator to this helper; v1 single-repo callers can keep using the
+ * unscoped `laneWorktreeDir`.
+ */
+export function laneWorktreeDirForRepo(
+	projectRoot: string,
+	repoName: string,
+	lane: number,
+): string {
+	return path.join(worktreesDir(projectRoot), repoName, `lane-${lane}`);
+}
+
 export function controlFifoPath(projectRoot: string): string {
 	return path.join(orchaDir(projectRoot), "control.fifo");
+}
+
+// ---------- v2: mailbox layout ----------
+//
+// Per-batch mailbox tree:
+//   batches/<batchId>/mailbox/
+//     <sessionName>/{inbox,outbox,ack}/   ← one tree per worker (sessionName = task id)
+//                                            and one for the supervisor (sessionName = "supervisor")
+//     _broadcast/inbox/                   ← messages addressed to "_broadcast"
+//     events.ndjson                       ← append-only audit log
+//
+// Reviewer/merger have no mailbox: their lifetimes are too short and the
+// orchestrator delivers their inputs via stdin / role-prompt.
+
+export function mailboxDir(projectRoot: string, batchId: string): string {
+	return path.join(batchDir(projectRoot, batchId), "mailbox");
+}
+
+export function mailboxRoot(
+	projectRoot: string,
+	batchId: string,
+	sessionName: string,
+): string {
+	return path.join(mailboxDir(projectRoot, batchId), sessionName);
+}
+
+export function mailboxInboxDir(
+	projectRoot: string,
+	batchId: string,
+	sessionName: string,
+): string {
+	return path.join(mailboxRoot(projectRoot, batchId, sessionName), "inbox");
+}
+
+export function mailboxOutboxDir(
+	projectRoot: string,
+	batchId: string,
+	sessionName: string,
+): string {
+	return path.join(mailboxRoot(projectRoot, batchId, sessionName), "outbox");
+}
+
+export function mailboxAckDir(
+	projectRoot: string,
+	batchId: string,
+	sessionName: string,
+): string {
+	return path.join(mailboxRoot(projectRoot, batchId, sessionName), "ack");
+}
+
+export function mailboxBroadcastInbox(projectRoot: string, batchId: string): string {
+	return path.join(mailboxDir(projectRoot, batchId), "_broadcast", "inbox");
+}
+
+export function mailboxEventsPath(projectRoot: string, batchId: string): string {
+	return path.join(mailboxDir(projectRoot, batchId), "events.ndjson");
+}
+
+// ---------- v2: review verdicts ----------
+//
+// Per-batch reviews directory:
+//   batches/<batchId>/reviews/<taskId>-R<NNN>-<type>-step<N>.md
+
+export function reviewsRoot(projectRoot: string, batchId: string): string {
+	return path.join(batchDir(projectRoot, batchId), "reviews");
+}
+
+export function reviewVerdictPath(
+	projectRoot: string,
+	batchId: string,
+	taskId: string,
+	reviewIndex: number,
+	type: ReviewType,
+	step: number,
+): string {
+	const padded = String(reviewIndex).padStart(3, "0");
+	return path.join(
+		reviewsRoot(projectRoot, batchId),
+		`${taskId}-R${padded}-${type}-step${step}.md`,
+	);
 }
 
 // ---------- Atomic JSON read/write ----------

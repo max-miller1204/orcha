@@ -35,6 +35,9 @@ const SUBCOMMANDS = {
 	resume: "Resume a paused batch",
 	abort: "Abort the active batch (use --hard for immediate termination)",
 	integrate: "Merge the orch branch into the working branch",
+	// v2 additions (Wave 5 ships stubs; Wave 6 leaves fill in implementations).
+	"review-step": "Request an inline mid-task review (called by workers)",
+	mail: "Send/check/inspect inter-agent mail (mail send|check|history|broadcast)",
 };
 
 function usage() {

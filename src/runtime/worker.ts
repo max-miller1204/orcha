@@ -8,7 +8,14 @@
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { ENV_VARS, type Role, type TaskRole, type ThinkingBudget, type WorkerEvent } from "../types.js";
+import {
+	ENV_VARS,
+	type ReviewLevel,
+	type Role,
+	type TaskRole,
+	type ThinkingBudget,
+	type WorkerEvent,
+} from "../types.js";
 
 export interface SpawnRoleOpts {
 	role: Role;
@@ -38,6 +45,20 @@ export interface SpawnRoleOpts {
 	 * Override the claude binary. Defaults to `claude` from PATH.
 	 */
 	claudeBin?: string;
+
+	// ---------- v2 (optional) ----------
+	//
+	// When set, these surface to the spawned process via ORCHA_REPO,
+	// ORCHA_REVIEW_LEVEL, and ORCHA_BATCH_DIR. Workers gate v2 behavior
+	// (mail polling, inline review_step) on their presence — v1 batches
+	// leave these undefined and behave exactly as before.
+
+	/** v2 polyrepo: which repo this task targets (matches a key in config.repos). */
+	repo?: string;
+	/** v2 inline review_step: how aggressively the worker should self-review. */
+	reviewLevel?: ReviewLevel;
+	/** v2: absolute path to the batch's state directory (.../batches/<batchId>). */
+	batchDir?: string;
 }
 
 export interface RoleHandle {
@@ -71,16 +92,23 @@ export function buildClaudeArgs(opts: SpawnRoleOpts): string[] {
 }
 
 export function buildRoleEnv(opts: SpawnRoleOpts): Record<string, string> {
-	return {
-		...process.env as Record<string, string>,
+	const env: Record<string, string> = {
+		...(process.env as Record<string, string>),
 		[ENV_VARS.BATCH_ID]: opts.batchId,
 		[ENV_VARS.TASK_ID]: opts.taskId,
 		[ENV_VARS.LANE]: String(opts.lane),
 		[ENV_VARS.ROLE]: opts.role,
 		[ENV_VARS.WORKTREE]: opts.worktree,
 		[ENV_VARS.STATUS_PATH]: opts.statusPath,
-		...(opts.extraEnv ?? {}),
 	};
+	// v2: only emit when the orchestrator has values for them. Worker prompt
+	// gates behavior on presence (not on truthy strings).
+	if (opts.repo !== undefined) env[ENV_VARS.REPO] = opts.repo;
+	if (opts.reviewLevel !== undefined) {
+		env[ENV_VARS.REVIEW_LEVEL] = String(opts.reviewLevel);
+	}
+	if (opts.batchDir !== undefined) env[ENV_VARS.BATCH_DIR] = opts.batchDir;
+	return { ...env, ...(opts.extraEnv ?? {}) };
 }
 
 export function spawnRole(opts: SpawnRoleOpts): RoleHandle {

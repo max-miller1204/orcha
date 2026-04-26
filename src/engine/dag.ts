@@ -11,7 +11,7 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import YAML from "yaml";
-import type { TaskPacket } from "../types.js";
+import type { ReviewLevel, TaskPacket } from "../types.js";
 
 // ---------- PROMPT.md parsing ----------
 
@@ -22,6 +22,24 @@ export interface ParsedPromptFrontmatter {
 	slug?: string;
 	deps?: string[];
 	area?: string;
+	// v2 additions: optional, backward-compat. Frontmatter accepts both
+	// `review-level` (kebab-case, what humans write) and `reviewLevel`.
+	repo?: string;
+	reviewLevel?: number;
+	"review-level"?: number;
+}
+
+const VALID_REVIEW_LEVELS: ReadonlySet<number> = new Set([0, 1, 2, 3]);
+
+function coerceReviewLevel(raw: unknown): ReviewLevel | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	const n = typeof raw === "number" ? raw : Number(raw);
+	if (!Number.isInteger(n) || !VALID_REVIEW_LEVELS.has(n)) {
+		throw new Error(
+			`invalid review-level ${JSON.stringify(raw)} — must be 0, 1, 2, or 3`,
+		);
+	}
+	return n as ReviewLevel;
 }
 
 export function extractFrontmatter(raw: string): {
@@ -46,7 +64,10 @@ export async function parsePromptPacket(promptPath: string): Promise<TaskPacket>
 	const { frontmatter } = extractFrontmatter(raw);
 	const dir = path.dirname(promptPath);
 	const dirName = path.basename(dir);
-	return {
+	const reviewLevel = coerceReviewLevel(
+		frontmatter.reviewLevel ?? frontmatter["review-level"],
+	);
+	const packet: TaskPacket = {
 		id: frontmatter.id ?? dirName,
 		slug: frontmatter.slug ?? dirName,
 		deps: Array.isArray(frontmatter.deps) ? frontmatter.deps : [],
@@ -54,6 +75,9 @@ export async function parsePromptPacket(promptPath: string): Promise<TaskPacket>
 		promptPath,
 		statusPath: path.join(dir, "STATUS.md"),
 	};
+	if (frontmatter.repo !== undefined) packet.repo = String(frontmatter.repo);
+	if (reviewLevel !== undefined) packet.reviewLevel = reviewLevel;
+	return packet;
 }
 
 // ---------- Dependency-ordered waves ----------
@@ -185,4 +209,82 @@ export function assignLanesPerWave(
 		Object.assign(merged, assignLanes(w, maxLanes));
 	}
 	return merged;
+}
+
+// ---------- v2: polyrepo ----------
+
+export const DEFAULT_REPO_NAME = "default";
+
+export class CrossRepoDependencyError extends Error {
+	readonly task: string;
+	readonly taskRepo: string;
+	readonly dep: string;
+	readonly depRepo: string;
+	constructor(task: string, taskRepo: string, dep: string, depRepo: string) {
+		super(
+			`task "${task}" (repo "${taskRepo}") depends on "${dep}" (repo "${depRepo}") — ` +
+				"cross-repo deps are not supported in v2; split into separate batches " +
+				"or co-locate the tasks in one repo.",
+		);
+		this.name = "CrossRepoDependencyError";
+		this.task = task;
+		this.taskRepo = taskRepo;
+		this.dep = dep;
+		this.depRepo = depRepo;
+	}
+}
+
+export function repoOf(packet: TaskPacket, defaultRepo: string = DEFAULT_REPO_NAME): string {
+	return packet.repo ?? defaultRepo;
+}
+
+/**
+ * Walk every packet's deps and throw on the first cross-repo dependency.
+ * Wave 6 leaf 6a relies on this to keep per-repo DAGs independent.
+ *
+ * `defaultRepo` is the name used when a packet omits `repo:`. It must match
+ * the orchestrator's resolution (typically `config.defaultRepo` or the
+ * implicit `"default"` when no v2 config is present).
+ */
+export function validateNoCrossRepoDeps(
+	packets: TaskPacket[],
+	defaultRepo: string = DEFAULT_REPO_NAME,
+): void {
+	const repoById = new Map<string, string>();
+	for (const p of packets) repoById.set(p.id, repoOf(p, defaultRepo));
+	for (const p of packets) {
+		const taskRepo = repoOf(p, defaultRepo);
+		for (const d of p.deps) {
+			const depRepo = repoById.get(d);
+			if (depRepo !== undefined && depRepo !== taskRepo) {
+				throw new CrossRepoDependencyError(p.id, taskRepo, d, depRepo);
+			}
+		}
+	}
+}
+
+/**
+ * Group packets by repo. Wave 5 stub: returns a single-entry Map keyed by
+ * `defaultRepo` containing all packets — preserves v1 behavior. Wave 6 leaf
+ * 6a replaces the body with a real per-repo partition.
+ *
+ * Iteration order of the returned Map is deterministic: repos are sorted
+ * lexicographically (so lane numbers assigned across the partition are
+ * reproducible).
+ */
+export function partitionByRepo(
+	packets: TaskPacket[],
+	defaultRepo: string = DEFAULT_REPO_NAME,
+): Map<string, TaskPacket[]> {
+	const byRepo = new Map<string, TaskPacket[]>();
+	for (const p of packets) {
+		const r = repoOf(p, defaultRepo);
+		const list = byRepo.get(r);
+		if (list) list.push(p);
+		else byRepo.set(r, [p]);
+	}
+	const sortedKeys = [...byRepo.keys()].sort();
+	const sorted = new Map<string, TaskPacket[]>();
+	for (const k of sortedKeys) sorted.set(k, byRepo.get(k) as TaskPacket[]);
+	return sorted;
 }

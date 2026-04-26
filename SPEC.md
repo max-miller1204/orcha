@@ -125,6 +125,81 @@ Manual smoke test (executed at end of Wave 4):
 11. After completion, `/orch-integrate` produces a clean merge from the orch branch into `main`. Re-run `/orch-status` and see the batch in history.
 12. Negative test: run `claude` outside tmux, execute `/orch all`, confirm orcha exits with `error: orcha requires an active tmux session ($TMUX is unset). Run inside tmux and try again.`
 
+## v2 features (out-of-scope items v1 deferred)
+
+### v2 Context
+
+v1 deferred polyrepo, auto-integration, inline `review_step`, and a mail system. v2 brings all four into scope behind opt-in config; v1 monorepo / manual-merge / post-task-review / no-mail batches keep working unchanged.
+
+### v2 Scope
+
+**In v2 scope**
+- PROMPT.md frontmatter gains optional `repo:` and `review-level:` fields (backward-compat defaults).
+- `OrchaConfig` gains `repos`, `integration`, `mail`, `review` blocks.
+- Per-repo dispatch, worktrees, orch branches, merge, and integrate.
+- Auto-integration modes: `ff-only`, `merge`, `rebase`, `pr`.
+- `orcha review-step` CLI for inline reviews; reviewer subprocess writes verdict file; worker reads verdict on stdout.
+- `orcha mail send|check|history|broadcast` CLI; mailbox under `.claude/orcha/batches/<id>/mailbox/`; supervisor + slash commands gain mail tools; dashboard adds Messages panel.
+
+**Still deferred (v3)**
+- Mail rate-limiting (sketch a tracker; do not enforce).
+- PR-mode CI-poll-then-merge. v2 opens the PR and exits.
+- Cross-repo task deps (rejected at parse time in v2).
+- Tmux-optional escape hatch / pi compat (still out).
+
+### v2 Design
+
+#### Schema additions (locked in Wave 5 scaffold)
+
+`src/types.ts`:
+- `TaskPacket` adds `repo?: string`, `reviewLevel?: 0|1|2|3`.
+- `BatchState` adds `repos: Record<string, {path, baseBranch, orchBranch}>` (populated even in single-repo mode, keyed `default`) and `integrationState?: {mode, attemptedAt, result, detail}`.
+- `TaskState` adds `repo: string`, `reviewCounter: number`.
+- `MailboxMessage = {id, batchId, from, to, type, content, timestamp, expectsReply?, replyTo?}` with `type: 'steer'|'query'|'abort'|'info'|'reply'|'escalate'`.
+
+`OrchaConfig` extension:
+```jsonc
+{
+  "repos":      { "default": { "path": ".", "defaultBranch": "main" } },
+  "integration":{ "mode": "manual", "remote": "origin", "prBase": "main" },
+  "mail":       { "enabled": false, "broadcastEnabled": true },
+  "review":     { "defaultLevel": 0 }
+}
+```
+
+Locked env vars added to every spawned role: `ORCHA_REPO`, `ORCHA_REVIEW_LEVEL`, `ORCHA_BATCH_DIR`.
+
+#### Polyrepo dispatch
+
+DAG parser stamps each task with `repo` (frontmatter or `defaultRepo`). Cross-repo deps rejected at parse time with a clear error. `topoSort` partitions per repo, builds per-repo DAGs, merges into global waves; lane numbers stay global. `ensureLaneWorktree(lane, repo)` puts worktrees at `.claude/orcha/worktrees/<repoName>/<lane>`. Orch branch `orcha/<batchId>` exists per repo. `mergeBatch(batchId)` iterates `batchState.repos`.
+
+#### Auto-integration
+
+New `src/engine/integrate.ts` factors out current `src/cli/integrate.ts` body so manual CLI and engine terminal hook share one code path. `integrateBatch(batchId, mode, opts)` handles all four modes, iterating `batchState.repos`. Engine terminal hook calls it when `config.integration.mode !== 'manual'`. Failure preserves orch branches for manual recovery.
+
+#### Inline review_step
+
+Worker invokes `orcha review-step --type plan|code --step N [--baseline SHA]` via Bash. CLI spawns reviewer subprocess (reusing `spawnRole({role: 'reviewer'})`) with a generated review request prompt (PROMPT.md + STATUS.md + diff for code reviews). Reviewer writes verdict to `.claude/orcha/batches/<id>/reviews/<taskId>-R<NNN>-<type>-step<N>.md`. CLI parses verdict, prints `APPROVE|REVISE|RETHINK|UNAVAILABLE` on stdout, exits 0 (non-zero only on infrastructure error). Review level read from PROMPT.md frontmatter. STATUS.md tracks `**Review Counter:** N`.
+
+#### Mail system
+
+Layout: `.claude/orcha/batches/<batchId>/mailbox/<sessionName>/{inbox,outbox,ack}/` + `_broadcast/inbox/` + `events.ndjson`. `sessionName` = task id for workers; `supervisor` for the supervisor agent. Reviewer/merger have no mailbox. New `src/runtime/mail.ts`: `sendMessage`, `readInbox` (atomic rename to `ack/`), `readOutbox`, `appendAuditEvent`, `broadcastMessage`. CLI subcommands wrap the runtime. Worker prompt instructs to call `orcha mail check` after each commit. Supervisor agent + `.claude/commands/orch-mail.md` surface mail to humans. Dashboard tails `events.ndjson`.
+
+### v2 Verification
+
+End-to-end manual smoke at end of Wave 7:
+
+1. Polyrepo: 2-repo fixture; both repos get worktrees, orch branches, task commits; manual `/orch-integrate` merges each.
+2. Auto-integrate ff-only: `integration.mode: ff-only`; both repos auto-FF-merged; `integrationState.result == 'ok'`.
+3. Auto-integrate non-FF regression: conflicting commit on `main` mid-run; `result: 'conflict'`, orch branch preserved, manual `--mode merge` resolves.
+4. Auto-integrate pr-mode: `gh auth status` happy; PR opened; URL stored in `integrationState.detail`.
+5. Inline review_step: task with `review-level: 2` triggers two `review-step` calls; verdict files in `batches/<id>/reviews/`; STATUS.md `**Review Counter:** 2`; TUI dashboard shows reviewer sub-row.
+6. Mail steer: `/orch-mail send --to W1 --type steer ...`; worker picks it up at next `mail check`, acknowledges in STATUS.md.
+7. Mail escalate: worker `orcha mail send --to supervisor --type escalate ...`; visible in dashboard Messages panel.
+8. Mail broadcast: `/orch-mail broadcast --content "..."` reaches every running worker.
+9. Mail worker→worker: two workers exchange a coordination message; both show in `events.ndjson`.
+10. v1 backward-compat: EXAMPLE-001 task (no repo:, no review-level:, default config) passes the v1 smoke verbatim.
+
 ## Waves
 
 ### Wave 1 — Scaffold & primitives (serial foundation)
@@ -187,6 +262,52 @@ Single branch `swarm/orcha-wave-4-integration`:
 - `orcha doctor` polish.
 
 Done-when: every step of the Verification section passes from a clean clone of `~/orcha`.
+
+### Wave 5 — v2 schema + scaffold (serial foundation)
+
+Single commit on main that locks contracts every Wave 6 leaf depends on. No parallel chunks.
+
+**Files:**
+- `src/types.ts` — add `repo`, `reviewLevel` to `TaskPacket`; add `repos`, `integrationState` to `BatchState`; add `repo`, `reviewCounter` to `TaskState`; define `MailboxMessage`, `MailboxMessageType`, `ReviewVerdict`, `IntegrationMode`; extend `OrchaConfig` with `repos`, `integration`, `mail`, `review` blocks (all optional w/ sensible defaults).
+- `src/state/store.ts` — path helpers `mailboxRoot(batchId, sessionName)`, `mailboxBroadcastInbox(batchId)`, `mailboxEventsPath(batchId)`, `reviewsRoot(batchId)`, `reviewVerdictPath(batchId, taskId, n, type, step)`.
+- `src/engine/dag.ts` — extend `parsePromptPacket` to read `repo` and `review-level` frontmatter (backward-compat: missing → `undefined`); add `validateNoCrossRepoDeps(packets)` that throws on violation; add `partitionByRepo(packets)` returning `Map<string, TaskPacket[]>` (Wave 5 returns single-entry map keyed by `default`; Wave 6 leaf 6a fills in the polyrepo case).
+- `src/engine/integrate.ts` — new module exporting `integrateBatch(batchId, mode, opts)`. Wave 5 implements `mode === 'ff-only'` by delegating to existing single-repo logic and throws `Error('integration mode <m> not implemented')` for `merge|rebase|pr`. Leaf 6b fills the rest.
+- `src/runtime/worker.ts` — `buildRoleEnv()` adds `ORCHA_REPO`, `ORCHA_REVIEW_LEVEL`, `ORCHA_BATCH_DIR`.
+- `bin/orcha.mjs` — register stub subcommands `review-step` and `mail` that print `TODO` and exit 0; route `mail send|check|history|broadcast` through a single dispatcher stub.
+- `.claude/orcha/config.example.json` — example config showing all v2 sections present and commented.
+- `.claude/agents/orcha-worker.md` — append two bullets that gate on env: "If `ORCHA_REVIEW_LEVEL` is set and ≥1, call `orcha review-step` at step boundaries." / "If `.claude/orcha/batches/$ORCHA_BATCH_ID/mailbox/$ORCHA_TASK_ID/inbox` exists, run `orcha mail check` after each commit and act on returned messages."
+
+**Locked in this commit (cannot change in later waves without amendment):**
+- The `MailboxMessage` envelope shape and the six `MailboxMessageType` values.
+- Mailbox + reviews on-disk layout under `.claude/orcha/batches/<id>/`.
+- `integrateBatch(batchId, mode, opts)` signature and the four `IntegrationMode` values.
+- Env vars added to `spawnRole`: `ORCHA_REPO`, `ORCHA_REVIEW_LEVEL`, `ORCHA_BATCH_DIR`.
+- Cross-repo dependencies forbidden at parse time.
+
+### Wave 6 — four parallel leaves
+
+Each leaf depends only on Wave 5 contracts and edits disjoint files (the two `orchestrator.ts` edits below are in non-adjacent regions).
+
+| Branch | Scope | Done-when |
+|---|---|---|
+| `swarm/orcha-wave-6-polyrepo` | Real `partitionByRepo` impl in `dag.ts`; `ensureLaneWorktree(lane, repo)` in `orchestrator.ts`; per-repo `mergeBatch` iteration; `batchState.repos` populated at launch; `orcha integrate` extended to iterate repos. | A 2-repo fixture batch dispatches workers in both repos, builds orch branches in both, and `orcha integrate --mode ff-only` FF-merges both. v1 single-repo fixture still passes verbatim. |
+| `swarm/orcha-wave-6-auto-integrate` | Fill in `integrateBatch` for `merge`, `rebase`, `pr`; engine terminal hook in `runOrchestrator`; `--mode` flag on `orcha integrate` CLI. PR mode uses `gh pr create`. | Smoke steps 2/3/4 pass: ff-only auto-merges, conflict regression preserves orch branch with `result: conflict`, pr-mode opens a PR with stored URL in `integrationState.detail`. |
+| `swarm/orcha-wave-6-review-step` | `orcha review-step` CLI; reviewer-prompt generator; verdict parser; `events.ndjson` integration so dashboard sees the sub-row; worker prompt update for level 1/2/3 step boundaries. | A task with `review-level: 2` triggers two `review-step` calls; verdict files land in `batches/<id>/reviews/`; STATUS.md shows `**Review Counter:** 2`; TUI dashboard shows reviewer sub-row during the call. |
+| `swarm/orcha-wave-6-mail` | `src/runtime/mail.ts`; `orcha mail send|check|history|broadcast` CLI; supervisor agent prompt + `/orch-mail` command; dashboard Messages panel + inbox-count column; worker prompt update for polling. | Smoke steps 6/7/8/9 pass: steer is delivered, escalate surfaces in dashboard, broadcast reaches all workers, worker→worker exchange recorded in `events.ndjson`. |
+
+Intra-wave sequencing: none. All four leaves only depend on the Wave 5 scaffold's frozen contracts.
+
+### Wave 7 — v2 integration polish (serial)
+
+Single branch `swarm/orcha-wave-7-integration`:
+- Run the full v2 Verification section end to end.
+- Update `README.md`, `docs/architecture.md`, `docs/install.md` for v2.
+- Add `docs/polyrepo.md`, `docs/mail.md`, `docs/review-step.md` short pages.
+- Extend `orcha doctor`: check `gh` presence when `integration.mode == 'pr'`; check every configured repo path exists and is a git repo; warn if `mail.enabled` but no mailbox dir for current batch.
+- Bug-fixes uncovered during smoke.
+- Final SPEC.md trailer recording Waves 5/6/7 execution dates.
+
+Done-when: every v2 Verification step passes from a clean clone of `~/orcha` with v2 config.
 
 ## Execution
 

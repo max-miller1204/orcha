@@ -1,0 +1,36 @@
+{
+  "tasksRoot": "orcha-tasks",
+  "roles": {
+    "worker":     { "model": "inherit", "thinking": "high" },
+    "reviewer":   { "model": "inherit", "thinking": "high" },
+    "merger":     { "model": "inherit", "thinking": "off" },
+    "supervisor": { "model": "inherit", "thinking": "high" }
+  },
+  "tmux": { "dashboardWindow": "orcha", "popupSize": "90%" },
+  "web":  { "port": 8099 },
+
+  "_v2_polyrepo_doc": "Optional. Omit for monorepo behavior. Each entry maps a name (used in PROMPT.md `repo:` frontmatter) to a path on disk and the branch the orchestrator should base orch branches on. `defaultRepo` is the name applied to packets that omit `repo:`.",
+  "repos": {
+    "default": { "path": ".",            "defaultBranch": "main" },
+    "ui":      { "path": "../my-app-ui", "defaultBranch": "main" }
+  },
+  "defaultRepo": "default",
+
+  "_v2_integration_doc": "Optional. mode=manual (default) preserves v1 behavior — user runs /orch-integrate manually. ff-only|merge|rebase auto-integrate per-repo at batch completion. pr opens a GitHub PR via gh and exits without merging.",
+  "integration": {
+    "mode": "manual",
+    "remote": "origin",
+    "prBase": "main"
+  },
+
+  "_v2_mail_doc": "Optional. enabled=false (default) — workers ignore mailbox even if env vars are set. broadcastEnabled=true allows /orch-mail broadcast.",
+  "mail": {
+    "enabled": false,
+    "broadcastEnabled": true
+  },
+
+  "_v2_review_doc": "Optional. defaultLevel=0 (default) — no inline reviews. Tasks override per-packet via PROMPT.md `review-level:` frontmatter (0|1|2|3).",
+  "review": {
+    "defaultLevel": 0
+  }
+}

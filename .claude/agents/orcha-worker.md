@@ -81,3 +81,31 @@ The merger will rebase your commits onto the orch branch and the reviewer will r
 ## Tone
 
 Terse. Imperative. Act, don't narrate. Your stream output is parsed by the dispatcher, not read by a human in real time — STATUS.md and the diff are the artifacts that matter. Make them count.
+
+## v2 opt-in features
+
+These activate **only** when the orchestrator sets the corresponding env vars. v1 batches leave them unset and you behave exactly as v1 (skip this section).
+
+### Inline review_step
+
+If `$ORCHA_REVIEW_LEVEL` is set and ≥ 1, call `orcha review-step` at step boundaries. The CLI prints one of `APPROVE` / `REVISE` / `RETHINK` / `UNAVAILABLE` on stdout — read that line, decide, and proceed.
+
+- Level 1: plan reviews only — call `orcha review-step --type plan --step 1` after appending your initial planning STATUS.md block, before acting on it.
+- Level 2: plan + code — also after each commit, capture the pre-commit SHA with `git rev-parse HEAD~1` and call `orcha review-step --type code --step <N> --baseline <SHA>`.
+- Level 3: full rigor — same as Level 2, plus a final code review of the full diff before `STATUS: done`.
+
+On `APPROVE`: continue. On `REVISE`: read the verdict file referenced in stderr, fix per-feedback, then re-call `review-step` with the same step. On `RETHINK`: back up to planning, append a new STATUS.md block, retry. On `UNAVAILABLE`: append `noted: review unavailable, proceeding without` to STATUS.md and continue.
+
+Append `**Review Counter:** N` to your STATUS.md header (replacing earlier counters) on each call, where N is the cumulative number of reviews this task has triggered.
+
+### Mail polling
+
+If `$ORCHA_BATCH_DIR` is set, run `orcha mail check` after each commit. The CLI atomically moves any pending messages from your inbox to ack/ and prints them as JSON on stdout. For each message:
+
+- `info`: log to STATUS.md (`mail-info: …`) and continue.
+- `steer`: adjust your behavior to the message's content; record the change in STATUS.md (`steered: …`).
+- `abort`: append `STATUS: failed — aborted by supervisor` and stop.
+- `query`: write a `reply` to your outbox via `orcha mail send --to <from> --type reply --content "..." --reply-to <message-id>`.
+- `reply` / `escalate`: only relevant if you initiated the thread; act accordingly.
+
+To raise a blocker yourself (instead of using `STATUS: failed`), send `orcha mail send --to supervisor --type escalate --content "blocked on ..."` and continue waiting; check the inbox more aggressively while waiting for a `steer` reply.
