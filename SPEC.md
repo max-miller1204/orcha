@@ -208,3 +208,5 @@ Run `/swarm` against this spec to execute Wave 1, then Wave 2, etc.
 _Wave 1 executed 2026-04-25: scaffold + locked contracts on main (no parallel chunks)._
 
 _Wave 2 executed 2026-04-25: branches swarm/orcha-wave-2-agent-worker, swarm/orcha-wave-2-agent-reviewer, swarm/orcha-wave-2-agent-merger, swarm/orcha-wave-2-agent-supervisor, swarm/orcha-wave-2-commands._
+
+_Wave 3 executed 2026-04-25: branches swarm/orcha-wave-3-engine, swarm/orcha-wave-3-cli, swarm/orcha-wave-3-tui-dashboard, swarm/orcha-wave-3-web-dashboard (preceded by scaffold commit a102cef that locked the per-subcommand dispatcher and orchestrator/dashboard exports)._
