@@ -210,3 +210,5 @@ _Wave 1 executed 2026-04-25: scaffold + locked contracts on main (no parallel ch
 _Wave 2 executed 2026-04-25: branches swarm/orcha-wave-2-agent-worker, swarm/orcha-wave-2-agent-reviewer, swarm/orcha-wave-2-agent-merger, swarm/orcha-wave-2-agent-supervisor, swarm/orcha-wave-2-commands._
 
 _Wave 3 executed 2026-04-25: branches swarm/orcha-wave-3-engine, swarm/orcha-wave-3-cli, swarm/orcha-wave-3-tui-dashboard, swarm/orcha-wave-3-web-dashboard (preceded by scaffold commit a102cef that locked the per-subcommand dispatcher and orchestrator/dashboard exports)._
+
+_Wave 4 executed 2026-04-25: branch swarm/orcha-wave-4-integration (single serial chunk; smoked Verification steps 1–6, 8, 10, 12 fully and 7, 9, 11 partial/fixture per docs/manual-smoke.md; implemented `orcha integrate`, fixed tsconfig rootDir, added doctor checks, shipped README + AGENTS + docs)._
