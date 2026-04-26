@@ -17,14 +17,22 @@ import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
-import { assignLanesPerWave, parsePromptPacket, topoSort } from "./dag.js";
+import {
+	assignLanesPerWave,
+	DEFAULT_REPO_NAME,
+	parsePromptPacket,
+	partitionByRepo,
+	repoOf,
+	topoSort,
+	validateNoCrossRepoDeps,
+} from "./dag.js";
 import { type ControlChannel, openControlChannel, waitWhilePaused } from "./control.js";
 import {
 	appendEvent,
 	batchDir,
 	configExists,
 	controlFifoPath,
-	laneWorktreeDir,
+	laneWorktreeDirForRepo,
 	readConfig,
 	readTopLevelState,
 	writeBatchState,
@@ -35,6 +43,7 @@ import { spawnRole } from "../runtime/worker.js";
 import type {
 	BatchState,
 	OrchaConfig,
+	RepoBatchState,
 	TaskPacket,
 	TaskRole,
 	TaskState,
@@ -93,28 +102,57 @@ export async function runOrchestrator(
 		opts.promptPaths.map((p) => parsePromptPacket(path.resolve(projectRoot, p))),
 	);
 
-	// 3. Build DAG.
-	const waves = topoSort(packets);
+	// 3. Resolve per-repo dispatch (v2). Falls back to a single implicit
+	//    `default` repo at projectRoot when config.repos is absent → v1 batches
+	//    behave exactly as before.
+	const defaultRepoName = config.defaultRepo ?? DEFAULT_REPO_NAME;
+	const repos = resolveRepos(config, projectRoot, defaultRepoName);
+	for (const p of packets) {
+		const r = repoOf(p, defaultRepoName);
+		if (!repos[r]) {
+			throw new Error(
+				`orcha run: task "${p.id}" targets repo "${r}", which is not configured ` +
+					`(known: ${Object.keys(repos).join(", ")}).`,
+			);
+		}
+	}
+	validateNoCrossRepoDeps(packets, defaultRepoName);
+
+	// 4. Per-repo topo sort, then zip into global waves so lanes stay shared
+	//    across repos within a wall-clock wave (lane numbers stay global).
+	const waves = buildGlobalWaves(packets, defaultRepoName);
 	const maxLanes = Math.max(...waves.map((w) => w.length), 1);
 	const laneAssignments = assignLanesPerWave(waves, maxLanes);
 
-	// 4. Build initial batch state.
+	// 5. Build initial batch state. Always populate `repos` (even for the
+	//    implicit-default v1 case) so downstream consumers — `orcha integrate`,
+	//    auto-integrate, dashboards — have one shape to read.
 	const batchId = makeBatchId();
-	const state = initialBatchState(batchId, waves, laneAssignments, packets);
+	const repoBatchStates = await captureRepoBatchStates(repos, batchId);
+	const state = initialBatchState(
+		batchId,
+		waves,
+		laneAssignments,
+		packets,
+		defaultRepoName,
+		repoBatchStates,
+	);
 
-	// 5. Dry run? Print plan and bail.
+	// 6. Dry run? Print plan and bail.
 	if (opts.dryRun) {
-		printDryRunPlan(state, packets);
+		printDryRunPlan(state, packets, repos, projectRoot);
 		return { batchId, exitCode: 0, finalState: state };
 	}
 
-	// 6. Real run — require tmux, persist state, set up control FIFO.
+	// 7. Real run — require tmux, persist state, set up control FIFO.
 	tmux.requireTmuxSession();
 	await writeBatchState(projectRoot, state);
 	await updateTopLevelStatePointer(projectRoot, batchId);
 
-	const orchBranch = `orcha/${batchId}`;
-	await ensureBranch(projectRoot, orchBranch);
+	// Create the orch branch in every repo before any worktree adds.
+	for (const rs of Object.values(repoBatchStates)) {
+		await ensureBranch(rs.path, rs.orchBranch);
+	}
 
 	const control = await openControlChannel(controlFifoPath(projectRoot));
 
@@ -123,7 +161,8 @@ export async function runOrchestrator(
 		batchId,
 		config,
 		state,
-		orchBranch,
+		repos,
+		defaultRepoName,
 		control,
 		packetsById: Object.fromEntries(packets.map((p) => [p.id, p])),
 	};
@@ -148,12 +187,19 @@ export async function runOrchestrator(
 
 // ---------- internals ----------
 
+interface ResolvedRepo {
+	name: string;
+	path: string;
+	defaultBranch: string;
+}
+
 interface DispatchCtx {
 	projectRoot: string;
 	batchId: string;
 	config: OrchaConfig;
 	state: BatchState;
-	orchBranch: string;
+	repos: Record<string, ResolvedRepo>;
+	defaultRepoName: string;
 	control: ControlChannel;
 	packetsById: Record<string, TaskPacket>;
 }
@@ -163,14 +209,18 @@ function initialBatchState(
 	waves: string[][],
 	laneAssignments: Record<string, number>,
 	packets: TaskPacket[],
+	defaultRepoName: string,
+	repoBatchStates: Record<string, RepoBatchState>,
 ): BatchState {
 	const taskStates: Record<string, TaskState> = {};
 	for (const p of packets) {
+		const repo = repoOf(p, defaultRepoName);
 		taskStates[p.id] = {
 			id: p.id,
 			role: "worker",
 			state: "pending",
 			lane: laneAssignments[p.id] ?? 0,
+			repo,
 		};
 	}
 	return {
@@ -179,7 +229,81 @@ function initialBatchState(
 		waves,
 		laneAssignments,
 		taskStates,
+		repos: repoBatchStates,
 	};
+}
+
+function resolveRepos(
+	config: OrchaConfig,
+	projectRoot: string,
+	defaultRepoName: string,
+): Record<string, ResolvedRepo> {
+	if (!config.repos || Object.keys(config.repos).length === 0) {
+		return {
+			[defaultRepoName]: {
+				name: defaultRepoName,
+				path: projectRoot,
+				defaultBranch: "",
+			},
+		};
+	}
+	const out: Record<string, ResolvedRepo> = {};
+	for (const [name, cfg] of Object.entries(config.repos)) {
+		const abs = path.isAbsolute(cfg.path) ? cfg.path : path.resolve(projectRoot, cfg.path);
+		out[name] = { name, path: abs, defaultBranch: cfg.defaultBranch };
+	}
+	return out;
+}
+
+async function captureRepoBatchStates(
+	repos: Record<string, ResolvedRepo>,
+	batchId: string,
+): Promise<Record<string, RepoBatchState>> {
+	const orchBranch = `orcha/${batchId}`;
+	const out: Record<string, RepoBatchState> = {};
+	for (const r of Object.values(repos)) {
+		const baseBranch = await captureBaseBranch(r);
+		out[r.name] = { path: r.path, baseBranch, orchBranch };
+	}
+	return out;
+}
+
+async function captureBaseBranch(repo: ResolvedRepo): Promise<string> {
+	try {
+		const out = await git(repo.path, ["symbolic-ref", "--short", "HEAD"]);
+		return out.trim();
+	} catch {
+		throw new Error(
+			`orcha run: repo "${repo.name}" at ${repo.path} has a detached HEAD ` +
+				"(no symbolic-ref). Check out a branch (e.g. `git -C " +
+				repo.path +
+				" switch <branch>`) and re-run.",
+		);
+	}
+}
+
+/**
+ * Build per-repo topo waves, then merge into a single global wave list by
+ * zipping waves position-wise: global wave N is the union of every repo's
+ * wave N (or empty for repos that ran out). Lane numbers stay global so
+ * worktree branch names don't collide across repos.
+ */
+function buildGlobalWaves(packets: TaskPacket[], defaultRepoName: string): string[][] {
+	const partitioned = partitionByRepo(packets, defaultRepoName);
+	const perRepoWaves: string[][][] = [];
+	for (const repoPackets of partitioned.values()) {
+		perRepoWaves.push(topoSort(repoPackets));
+	}
+	const depth = Math.max(0, ...perRepoWaves.map((w) => w.length));
+	const global: string[][] = [];
+	for (let i = 0; i < depth; i++) {
+		const merged: string[] = [];
+		for (const repoWaves of perRepoWaves) {
+			if (i < repoWaves.length) merged.push(...repoWaves[i]);
+		}
+		global.push(merged);
+	}
+	return global;
 }
 
 function makeBatchId(): string {
@@ -189,16 +313,38 @@ function makeBatchId(): string {
 	return `batch-${stamp}`;
 }
 
-function printDryRunPlan(state: BatchState, packets: TaskPacket[]): void {
+function printDryRunPlan(
+	state: BatchState,
+	packets: TaskPacket[],
+	repos: Record<string, ResolvedRepo>,
+	projectRoot: string,
+): void {
 	const byId = Object.fromEntries(packets.map((p) => [p.id, p]));
+	const repoNames = Object.keys(repos);
+	const isImplicitDefault =
+		repoNames.length === 1 && repoNames[0] === DEFAULT_REPO_NAME;
 	console.log(`batch ${state.id} (dry-run)`);
 	console.log(`tasks: ${packets.length} · waves: ${state.waves.length}`);
+	if (!isImplicitDefault) {
+		console.log("repos:");
+		for (const name of repoNames) {
+			console.log(`  ${name}: ${repos[name].path}`);
+		}
+	}
 	for (const [i, wave] of state.waves.entries()) {
 		console.log(`  wave ${i + 1} (${wave.length} task${wave.length === 1 ? "" : "s"}):`);
 		for (const id of wave) {
 			const lane = state.laneAssignments[id] ?? 0;
 			const slug = byId[id]?.slug ?? id;
-			console.log(`    lane-${lane}  ${id}  (${slug})`);
+			const repo = state.taskStates[id]?.repo;
+			if (isImplicitDefault) {
+				console.log(`    lane-${lane}  ${id}  (${slug})`);
+			} else {
+				const wt = repo ? laneWorktreeDirForRepo(projectRoot, repo, lane) : "";
+				console.log(
+					`    lane-${lane}  ${id}  (${slug})  repo=${repo}  worktree=${wt}`,
+				);
+			}
 		}
 	}
 }
@@ -235,20 +381,22 @@ async function git(cwd: string, args: string[]): Promise<string> {
 
 async function ensureLaneWorktree(
 	projectRoot: string,
+	repoName: string,
+	repoPath: string,
 	lane: number,
 	orchBranch: string,
 ): Promise<{ worktree: string; laneBranch: string }> {
-	const worktree = laneWorktreeDir(projectRoot, lane);
+	const worktree = laneWorktreeDirForRepo(projectRoot, repoName, lane);
 	const laneBranch = `${orchBranch}-lane-${lane}`;
 
 	await fs.mkdir(path.dirname(worktree), { recursive: true });
 
-	const registered = await listWorktreePaths(projectRoot);
+	const registered = await listWorktreePaths(repoPath);
 	if (!registered.has(worktree)) {
-		if (!(await branchExists(projectRoot, laneBranch))) {
-			await git(projectRoot, ["branch", laneBranch, orchBranch]);
+		if (!(await branchExists(repoPath, laneBranch))) {
+			await git(repoPath, ["branch", laneBranch, orchBranch]);
 		}
-		await git(projectRoot, ["worktree", "add", worktree, laneBranch]);
+		await git(repoPath, ["worktree", "add", worktree, laneBranch]);
 	} else {
 		// Lane being reused across waves — fast-forward the lane branch to the
 		// current orch HEAD so the next task starts from up-to-date state.
@@ -262,9 +410,9 @@ async function ensureLaneWorktree(
 	return { worktree, laneBranch };
 }
 
-async function listWorktreePaths(projectRoot: string): Promise<Set<string>> {
+async function listWorktreePaths(repoPath: string): Promise<Set<string>> {
 	try {
-		const out = await git(projectRoot, ["worktree", "list", "--porcelain"]);
+		const out = await git(repoPath, ["worktree", "list", "--porcelain"]);
 		const paths = new Set<string>();
 		for (const line of out.split("\n")) {
 			if (line.startsWith("worktree ")) paths.add(line.slice("worktree ".length).trim());
@@ -327,8 +475,20 @@ async function runRole(role: TaskRole, taskId: string, ctx: DispatchCtx): Promis
 	const packet = ctx.packetsById[taskId];
 	if (!packet) throw new Error(`runRole: unknown task ${taskId}`);
 
+	const repoName = repoOf(packet, ctx.defaultRepoName);
+	const repo = ctx.repos[repoName];
+	if (!repo) throw new Error(`runRole: task ${taskId} → unknown repo ${repoName}`);
+	const repoState = ctx.state.repos?.[repoName];
+	if (!repoState) throw new Error(`runRole: missing batchState.repos[${repoName}]`);
+
 	const lane = ctx.state.laneAssignments[taskId] ?? 0;
-	const { worktree } = await ensureLaneWorktree(ctx.projectRoot, lane, ctx.orchBranch);
+	const { worktree } = await ensureLaneWorktree(
+		ctx.projectRoot,
+		repoName,
+		repo.path,
+		lane,
+		repoState.orchBranch,
+	);
 	const systemPromptFile = await resolveSystemPromptFile(ctx.projectRoot, role);
 	const prompt = await buildRolePrompt(role, packet, worktree);
 
@@ -349,6 +509,8 @@ async function runRole(role: TaskRole, taskId: string, ctx: DispatchCtx): Promis
 		systemPromptFile,
 		prompt,
 		cwd: worktree,
+		repo: repoName,
+		batchDir: batchDir(ctx.projectRoot, ctx.batchId),
 	});
 
 	let paneId: string | undefined;
