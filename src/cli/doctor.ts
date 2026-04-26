@@ -13,9 +13,12 @@ import { extractFrontmatter } from "../engine/dag.js";
 import {
 	agentsDir,
 	configPath,
+	mailboxDir,
 	orchaDir,
 	readConfig,
+	readTopLevelState,
 } from "../state/store.js";
+import type { OrchaConfig } from "../types.js";
 import { hasFlag } from "./_shared/args.js";
 import { pluginRepoRoot } from "./_shared/paths.js";
 
@@ -40,6 +43,7 @@ export async function main(args: string[]): Promise<number> {
 	}
 
 	const cwd = process.cwd();
+	const cfg = await tryReadConfig(cwd);
 	const checks: { name: string; result: CheckResult; required: boolean }[] = [
 		{ name: "node >= 22", result: checkNodeVersion(), required: true },
 		{ name: "tmux on PATH", result: await checkBinary("tmux", ["-V"]), required: true },
@@ -52,6 +56,18 @@ export async function main(args: string[]): Promise<number> {
 		{ name: "agent prompts", result: await checkAgentPrompts(cwd), required: false },
 		{ name: "build artifacts (dist/)", result: await checkBuildArtifacts(), required: false },
 	];
+
+	// v2 conditional checks — only fire when the relevant config block is set
+	// so v1-only installs don't see new lines they don't care about.
+	if (cfg?.integration?.mode === "pr") {
+		checks.push({ name: "gh CLI (pr mode)", result: await checkGhForPrMode(cwd), required: false });
+	}
+	if (cfg?.repos && Object.keys(cfg.repos).length > 0) {
+		checks.push({ name: "configured repos", result: await checkConfiguredRepos(cwd, cfg), required: true });
+	}
+	if (cfg?.mail?.enabled === true) {
+		checks.push({ name: "mailbox dir (active batch)", result: await checkMailboxForActiveBatch(cwd), required: false });
+	}
 
 	let nameWidth = 0;
 	for (const c of checks) if (c.name.length > nameWidth) nameWidth = c.name.length;
@@ -191,6 +207,107 @@ async function checkExamplePacket(cwd: string): Promise<CheckResult> {
 			summary: "missing or unreadable",
 			hint: "run `orcha init` to scaffold .claude/orcha/example/EXAMPLE-001/",
 		};
+	}
+}
+
+async function tryReadConfig(cwd: string): Promise<OrchaConfig | undefined> {
+	try {
+		return await readConfig(cwd);
+	} catch {
+		return undefined;
+	}
+}
+
+async function checkGhForPrMode(cwd: string): Promise<CheckResult> {
+	const version = await execTry("gh", ["--version"], { cwd });
+	if (!version.ok) {
+		return {
+			status: "warn",
+			summary: "`gh` not found on PATH (integration.mode=pr will fail)",
+			hint: "install GitHub CLI (https://cli.github.com) and run `gh auth login`",
+		};
+	}
+	const auth = await execTry("gh", ["auth", "status"], { cwd });
+	if (!auth.ok) {
+		return {
+			status: "warn",
+			summary: "`gh` is installed but not authenticated",
+			hint: "run `gh auth login` so `orcha integrate --mode pr` can open PRs",
+		};
+	}
+	const first = version.stdout.split("\n")[0]?.trim() ?? "(found)";
+	return { status: "ok", summary: `${first} (auth ok)` };
+}
+
+async function checkConfiguredRepos(cwd: string, cfg: OrchaConfig): Promise<CheckResult> {
+	const entries = Object.entries(cfg.repos ?? {});
+	if (entries.length === 0) return { status: "ok", summary: "no repos configured" };
+	const failures: string[] = [];
+	for (const [name, repo] of entries) {
+		const abs = path.isAbsolute(repo.path) ? repo.path : path.resolve(cwd, repo.path);
+		try {
+			await fs.access(abs);
+		} catch {
+			failures.push(`${name}: path ${abs} not accessible`);
+			continue;
+		}
+		const r = await execTry("git", ["-C", abs, "rev-parse", "--git-dir"], { cwd });
+		if (!r.ok) {
+			failures.push(`${name}: ${abs} is not a git working tree`);
+		}
+	}
+	if (failures.length === 0) {
+		return { status: "ok", summary: `${entries.length}/${entries.length} repo paths exist and are git working trees` };
+	}
+	return {
+		status: "fail",
+		summary: failures.join("; "),
+		hint: "fix the offending `repos.<name>.path` in .claude/orcha/config.json",
+	};
+}
+
+async function checkMailboxForActiveBatch(cwd: string): Promise<CheckResult> {
+	let top: Awaited<ReturnType<typeof readTopLevelState>>;
+	try {
+		top = await readTopLevelState(cwd);
+	} catch {
+		return { status: "ok", summary: "no top-level state yet (mail.enabled but no batch run)" };
+	}
+	const batchId = top.currentBatchId;
+	if (!batchId) {
+		return { status: "ok", summary: "no active batch (mailbox dir not required yet)" };
+	}
+	const dir = mailboxDir(cwd, batchId);
+	try {
+		const stat = await fs.stat(dir);
+		if (!stat.isDirectory()) {
+			return {
+				status: "warn",
+				summary: `${path.relative(cwd, dir)} exists but is not a directory`,
+				hint: "delete the stale entry and re-run `orcha mail send` to recreate",
+			};
+		}
+		return { status: "ok", summary: `present at ${path.relative(cwd, dir)}` };
+	} catch {
+		return {
+			status: "warn",
+			summary: `mailbox dir missing for batch ${batchId} (${path.relative(cwd, dir)})`,
+			hint: "expected when mail.enabled but no message has been sent yet — first `orcha mail send` will create it",
+		};
+	}
+}
+
+async function execTry(
+	cmd: string,
+	args: string[],
+	opts: { cwd?: string } = {},
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+	try {
+		const { stdout, stderr } = await execFileAsync(cmd, args, { cwd: opts.cwd, encoding: "utf8" });
+		return { ok: true, stdout, stderr };
+	} catch (err: unknown) {
+		const e = err as { stdout?: string; stderr?: string };
+		return { ok: false, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
 	}
 }
 
