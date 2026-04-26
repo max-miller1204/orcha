@@ -206,3 +206,5 @@ Branch naming: swarm/orcha-wave-{n}-{leaf-slug}
 Run `/swarm` against this spec to execute Wave 1, then Wave 2, etc.
 
 _Wave 1 executed 2026-04-25: scaffold + locked contracts on main (no parallel chunks)._
+
+_Wave 2 executed 2026-04-25: branches swarm/orcha-wave-2-agent-worker, swarm/orcha-wave-2-agent-reviewer, swarm/orcha-wave-2-agent-merger, swarm/orcha-wave-2-agent-supervisor, swarm/orcha-wave-2-commands._
