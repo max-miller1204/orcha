@@ -22,6 +22,24 @@ visualisation and SSE-driven activity feeds.
 - **Plain files for state.** `state.json`, `events.ndjson`, and `STATUS.md`
   per task. Easy to tail, easy to diff, easy to resume.
 
+### v2 additions (opt-in)
+
+- **Polyrepo dispatch.** Tag tasks with `repo: <name>` in PROMPT.md
+  frontmatter. orcha builds per-repo worktrees, per-repo `orcha/<batchId>`
+  branches, and merges each repo independently. Cross-repo deps rejected at
+  parse time. See [docs/polyrepo.md](docs/polyrepo.md).
+- **Auto-integrate at terminal.** `integration.mode: ff-only|merge|rebase|pr`
+  in `config.json`. Manual mode (default) preserves v1 behavior. PR mode
+  pushes the orch branch and opens a GitHub PR via `gh`.
+- **Inline `review_step`.** Tasks set `review-level: 1|2|3` in PROMPT.md;
+  workers call `orcha review-step` at step boundaries and get a real
+  reviewer subprocess verdict (`APPROVE`/`REVISE`/`RETHINK`/`UNAVAILABLE`).
+  See [docs/review-step.md](docs/review-step.md).
+- **File-based mail.** Six message types between workers + supervisor:
+  `info | steer | query | abort | reply | escalate`. Wired into the
+  TUI/web dashboards as a Messages panel and an inbox-count column. Opt
+  in via `mail.enabled: true`. See [docs/mail.md](docs/mail.md).
+
 ## Quickstart (30 seconds)
 
 ```bash
@@ -52,20 +70,34 @@ version: clone this repo into `~/.claude/plugins/orcha`, then
 | `orcha status [--batch <id>]` | Print active batch wave/lane progress |
 | `orcha dashboard [--tui]` | Web (default) or in-tmux Ink dashboard |
 | `orcha pause` / `resume` / `abort` | Send control signals to the active batch |
-| `orcha integrate [--batch <id>] [--rebase]` | Merge `orcha/<batchId>` into the current branch |
+| `orcha integrate [--batch <id>] [--rebase] [--mode <m>]` | Merge `orcha/<batchId>` into the current branch (`--mode ff-only\|merge\|rebase\|pr` opts into the v2 per-repo path) |
+| `orcha review-step --type plan\|code --step <N> [--baseline <SHA>]` | (v2) called by workers — request a mid-task review; prints `APPROVE\|REVISE\|RETHINK\|UNAVAILABLE` |
+| `orcha mail send\|check\|history\|broadcast` | (v2) inter-agent mail — see `docs/mail.md` |
 
 ## Documentation
 
 - [docs/install.md](docs/install.md) — full install + first-run smoke
 - [docs/architecture.md](docs/architecture.md) — components, worker lifecycle, on-disk layout, locked contracts
-- [docs/manual-smoke.md](docs/manual-smoke.md) — end-to-end verification commands for the live `claude -p` paths
+- [docs/manual-smoke.md](docs/manual-smoke.md) — v1 end-to-end verification commands
+- [docs/manual-smoke-v2.md](docs/manual-smoke-v2.md) — v2 verification runbook (polyrepo, auto-integrate, review-step, mail)
+- [docs/polyrepo.md](docs/polyrepo.md) — v2 polyrepo configuration + dispatch
+- [docs/mail.md](docs/mail.md) — v2 mail system reference
+- [docs/review-step.md](docs/review-step.md) — v2 inline `review-step` reference
 - [AGENTS.md](AGENTS.md) — convention guide for Claude Code agents working in this repo
 - [SPEC.md](SPEC.md) — design spec (waves, scope, verification)
 
 ## Status
 
-v1 — single-repo, post-task review only, tmux-required. See `SPEC.md`
-"Out of scope" for the explicit non-features.
+v1 (stable): single-repo, post-task review only, tmux-required.
+
+v2 (additive, opt-in): polyrepo dispatch, auto-integration modes, inline
+`review-step`, file-based mail. Every v2 feature is gated on
+`config.json` blocks (`repos`, `integration`, `review`, `mail`) or
+PROMPT.md frontmatter (`repo:`, `review-level:`); a v1 config + v1
+PROMPT.md still runs the v1 path verbatim.
+
+See `SPEC.md` "v2 Scope" / "Still deferred (v3)" for the explicit
+non-features.
 
 ## Help / feedback
 

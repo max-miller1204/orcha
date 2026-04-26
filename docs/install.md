@@ -12,6 +12,18 @@ publish — install is by clone (or symlink, for development).
   worker/reviewer/merger/supervisor invocation.
 - **git ≥ 2.30** (worktrees are used heavily).
 
+### v2 prerequisites (only if you opt into the v2 features)
+
+- **`gh` CLI** with `gh auth login` — required only when
+  `integration.mode` is set to `pr`. `orcha doctor` warns (does not
+  error) when `gh` is missing while pr-mode is configured. Other modes
+  (`ff-only`, `merge`, `rebase`, `manual`) do not need `gh`.
+- **All configured `repos[<name>].path` exist as git working trees** —
+  `orcha doctor` errors otherwise (the new `configured repos` check).
+- **`mail.enabled: true`** is enough to surface mail in dashboards;
+  `orcha doctor` warns when an active batch's mailbox dir is still
+  missing (normal until the first `orcha mail send` for the batch).
+
 ## Step 1 — clone the plugin
 
 ```bash
@@ -60,7 +72,7 @@ orcha init           # creates .claude/orcha/{config.json,state.json,agents/,exa
 orcha doctor         # all required checks should be green
 ```
 
-A green `orcha doctor` run looks like this:
+A green `orcha doctor` run looks like this (v1 default config):
 
 ```
 ✓ node >= 22                 v22.x
@@ -80,6 +92,17 @@ orcha doctor: all required checks passed
 The `inside tmux session` check is **warn-only** — orcha will still
 scaffold and dry-run outside tmux, but `orcha run` requires `$TMUX` to be
 set.
+
+With v2 config blocks present, three extra lines appear:
+
+```
+✓ gh CLI (pr mode)           gh version 2.x ... (auth ok)        # only when integration.mode=pr
+✓ configured repos           N/N repo paths exist and are git working trees   # only when repos: { … }
+✓ mailbox dir (active batch) <relpath> | no active batch | mailbox dir missing for batch <id>  # only when mail.enabled
+```
+
+`gh CLI` and `mailbox dir` are warn-only; `configured repos` is required
+(an unreachable repo path is a hard error).
 
 ## Step 5 — first run
 
