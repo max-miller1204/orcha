@@ -6,14 +6,313 @@
  *
  * - `async function runTuiDashboard(args: string[]): Promise<number>`
  *
- * Called from `src/cli/dashboard.ts` when the user passes `--tui`. The TUI
- * chunk should read `.claude/orcha/batches/<id>/events.ndjson`, render the
- * status grid via Ink, handle ↑/↓/Enter/q keys, and shell out to
- * `tmux display-popup -E …` on Enter.
+ * Reads `.claude/orcha/state.json` (for the active batch id), tails
+ * `.claude/orcha/batches/<id>/events.ndjson`, polls the batch state, renders a
+ * status grid via Ink, and shells out to `tmux display-popup` on Enter.
  */
 
+import { promises as fs } from "node:fs";
+import React, { useEffect, useMemo, useState } from "react";
+import { Box, render, Text, useApp, useInput } from "ink";
+import { displayPopup } from "../runtime/tmux.js";
+import {
+	batchEventsPath,
+	batchStatePath,
+	readBatchState,
+	readTopLevelState,
+} from "../state/store.js";
+import type { BatchState, TaskState, WorkerEvent } from "../types.js";
+
+interface ParsedArgs {
+	batch?: string;
+}
+
+function parseArgs(args: string[]): ParsedArgs {
+	const out: ParsedArgs = {};
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "--batch" && i + 1 < args.length) {
+			out.batch = args[i + 1];
+			i++;
+		}
+	}
+	return out;
+}
+
+function eventSummary(ev: WorkerEvent): string {
+	switch (ev.type) {
+		case "start":
+			return `▶ start (${ev.role})`;
+		case "thinking":
+			return "⏳ thinking";
+		case "tool_use":
+			return ev.summary ? `✎ ${ev.tool}: ${ev.summary}` : `✎ ${ev.tool}`;
+		case "tool_result":
+			return `${ev.ok ? "✓" : "✗"} ${ev.tool}`;
+		case "message":
+			return ev.text;
+		case "status_update":
+			return ev.status;
+		case "exit":
+			return ev.code === 0 ? "✓ exited" : `✗ exit ${ev.code}`;
+		case "error":
+			return `⚠ ${ev.message}`;
+	}
+}
+
+function pad(s: string, n: number): string {
+	const trimmed = s.length > n ? `${s.slice(0, n - 1)}…` : s;
+	return trimmed.padEnd(n, " ");
+}
+
+function deriveWaveLabel(s: BatchState): string {
+	const total = s.waves.length;
+	if (total === 0) return "0/0";
+	for (let i = 0; i < total; i++) {
+		const wave = s.waves[i] ?? [];
+		const allDone = wave.every((id) => s.taskStates[id]?.state === "done");
+		if (!allDone) return `${i + 1}/${total}`;
+	}
+	return `${total}/${total}`;
+}
+
+function countActiveLanes(s: BatchState): number {
+	const active = new Set<number>();
+	for (const t of Object.values(s.taskStates)) {
+		if (t.state === "running" || t.state === "thinking" || t.state === "review") {
+			active.add(t.lane);
+		}
+	}
+	return active.size;
+}
+
+interface DashboardProps {
+	projectRoot: string;
+	batchId: string;
+}
+
+function Dashboard({ projectRoot, batchId }: DashboardProps) {
+	const { exit } = useApp();
+	const [batchState, setBatchState] = useState<BatchState | null>(null);
+	const [eventsByTask, setEventsByTask] = useState<
+		Record<string, { text: string; ts: string }>
+	>({});
+	const [selectedIdx, setSelectedIdx] = useState(0);
+	const [status, setStatus] = useState<string>("");
+
+	useEffect(() => {
+		let cancelled = false;
+		async function poll() {
+			try {
+				const s = await readBatchState(projectRoot, batchId);
+				if (!cancelled) setBatchState(s);
+			} catch {
+				/* batch state may not exist yet — ignore */
+			}
+		}
+		void poll();
+		const id = setInterval(poll, 500);
+		return () => {
+			cancelled = true;
+			clearInterval(id);
+		};
+	}, [projectRoot, batchId]);
+
+	useEffect(() => {
+		let cancelled = false;
+		let pos = 0;
+		let buf = "";
+		const eventsPath = batchEventsPath(projectRoot, batchId);
+
+		async function tick() {
+			if (cancelled) return;
+			try {
+				const stat = await fs.stat(eventsPath).catch(() => null);
+				if (!stat) return;
+				if (stat.size < pos) {
+					pos = 0;
+					buf = "";
+				}
+				if (stat.size <= pos) return;
+				const fh = await fs.open(eventsPath, "r");
+				try {
+					const len = stat.size - pos;
+					const buffer = Buffer.alloc(len);
+					await fh.read(buffer, 0, len, pos);
+					pos = stat.size;
+					buf += buffer.toString("utf8");
+				} finally {
+					await fh.close();
+				}
+				const lines = buf.split("\n");
+				buf = lines.pop() ?? "";
+				const updates: Record<string, { text: string; ts: string }> = {};
+				for (const line of lines) {
+					if (!line) continue;
+					try {
+						const ev = JSON.parse(line) as WorkerEvent;
+						updates[ev.taskId] = { text: eventSummary(ev), ts: ev.ts };
+					} catch {
+						/* skip malformed line */
+					}
+				}
+				if (!cancelled && Object.keys(updates).length > 0) {
+					setEventsByTask((prev) => ({ ...prev, ...updates }));
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+
+		void tick();
+		const id = setInterval(tick, 200);
+		return () => {
+			cancelled = true;
+			clearInterval(id);
+		};
+	}, [projectRoot, batchId]);
+
+	const tasks: TaskState[] = useMemo(() => {
+		if (!batchState) return [];
+		return Object.values(batchState.taskStates).sort((a, b) => {
+			if (a.lane !== b.lane) return a.lane - b.lane;
+			return a.id.localeCompare(b.id);
+		});
+	}, [batchState]);
+
+	useEffect(() => {
+		if (tasks.length === 0) return;
+		if (selectedIdx >= tasks.length) setSelectedIdx(tasks.length - 1);
+	}, [tasks.length, selectedIdx]);
+
+	useInput((input, key) => {
+		if (input === "q") {
+			exit();
+			return;
+		}
+		if (key.upArrow) {
+			setSelectedIdx((i) => Math.max(0, i - 1));
+			return;
+		}
+		if (key.downArrow) {
+			setSelectedIdx((i) => Math.min(Math.max(0, tasks.length - 1), i + 1));
+			return;
+		}
+		if (key.return) {
+			const t = tasks[selectedIdx];
+			if (!t) return;
+			if (!t.paneId) {
+				setStatus(`task ${t.id}: no paneId yet — nothing to attach to`);
+				return;
+			}
+			const session = (process.env.TMUX ?? "").split(",")[2] ?? "<session>";
+			const cmdLine = `tmux display-popup -E "tmux attach -t '${session}' \\; select-pane -t ${t.paneId}"`;
+			setStatus(`opening popup for ${t.id} (${t.paneId}): ${cmdLine}`);
+			void displayPopup({ paneId: t.paneId }).catch((err: unknown) => {
+				const msg = err instanceof Error ? err.message : String(err);
+				setStatus(`popup failed: ${msg}`);
+			});
+		}
+	});
+
+	const headerLine = batchState
+		? `batch ${batchState.id} · wave ${deriveWaveLabel(batchState)} · ${countActiveLanes(
+				batchState,
+			)} lane(s) active`
+		: `batch ${batchId} · loading…`;
+
+	return (
+		<Box flexDirection="column" borderStyle="round" paddingX={1}>
+			<Box>
+				<Text bold>{headerLine}</Text>
+			</Box>
+			<Box marginTop={1}>
+				<Text dimColor>
+					{pad("ID", 8)}
+					{pad("ROLE", 11)}
+					{pad("STATE", 11)}
+					LAST
+				</Text>
+			</Box>
+			{tasks.length === 0 ? (
+				<Box>
+					<Text color="yellow">(no tasks yet)</Text>
+				</Box>
+			) : (
+				tasks.map((t, i) => {
+					const ev = eventsByTask[t.id];
+					const last = ev?.text ?? t.lastEvent ?? "";
+					const selected = i === selectedIdx;
+					const text = `${pad(t.id, 8)}${pad(t.role, 11)}${pad(t.state, 11)}${last}`;
+					return (
+						<Box key={t.id}>
+							<Text inverse={selected} color={selected ? undefined : stateColor(t.state)}>
+								{text}
+							</Text>
+						</Box>
+					);
+				})
+			)}
+			<Box marginTop={1}>
+				<Text dimColor>↑/↓ select · enter: open pane · q: quit</Text>
+			</Box>
+			{status ? (
+				<Box>
+					<Text color="yellow" wrap="truncate">
+						{status}
+					</Text>
+				</Box>
+			) : null}
+		</Box>
+	);
+}
+
+function stateColor(s: TaskState["state"]): string | undefined {
+	switch (s) {
+		case "running":
+			return "cyan";
+		case "thinking":
+			return "magenta";
+		case "blocked":
+			return "yellow";
+		case "review":
+			return "blue";
+		case "merge":
+			return "blue";
+		case "done":
+			return "green";
+		case "failed":
+			return "red";
+		case "pending":
+			return undefined;
+		default:
+			return undefined;
+	}
+}
+
 export async function runTuiDashboard(args: string[]): Promise<number> {
-	void args;
-	console.log("TODO: orcha dashboard --tui (Wave 3 — TUI dashboard chunk)");
+	const projectRoot = process.cwd();
+	const parsed = parseArgs(args);
+	let batchId = parsed.batch;
+	if (!batchId) {
+		const top = await readTopLevelState(projectRoot);
+		batchId = top.currentBatchId;
+	}
+	if (!batchId) {
+		console.error(
+			"orcha dashboard --tui: no active batch (no --batch flag and no currentBatchId in .claude/orcha/state.json).",
+		);
+		return 1;
+	}
+	try {
+		await fs.access(batchStatePath(projectRoot, batchId));
+	} catch {
+		console.error(
+			`orcha dashboard --tui: batch ${batchId} not found at ${batchStatePath(projectRoot, batchId)}`,
+		);
+		return 1;
+	}
+
+	const instance = render(<Dashboard projectRoot={projectRoot} batchId={batchId} />);
+	await instance.waitUntilExit();
 	return 0;
 }
