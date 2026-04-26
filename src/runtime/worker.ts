@@ -70,6 +70,18 @@ export interface RoleHandle {
 
 const FALLBACK_ROLE: TaskRole = "worker";
 
+function mapThinkingBudget(t: ThinkingBudget): "disabled" | "adaptive" | "enabled" | null {
+	switch (t) {
+		case "off":
+			return null;
+		case "low":
+			return "adaptive";
+		case "medium":
+		case "high":
+			return "enabled";
+	}
+}
+
 /**
  * Build the argv for a `claude -p` invocation.
  *
@@ -81,12 +93,14 @@ export function buildClaudeArgs(opts: SpawnRoleOpts): string[] {
 	if (opts.model !== "inherit") {
 		args.push("--model", opts.model);
 	}
-	// thinking budget pass-through: claude accepts --thinking on/off/level depending
-	// on the model. We forward as-is and let claude validate.
-	if (opts.thinking !== "off") {
-		args.push("--thinking", opts.thinking);
+	// claude --thinking accepts disabled|adaptive|enabled. Map orcha's
+	// off|low|medium|high enum at the boundary so RoleConfig stays stable.
+	const claudeThinking = mapThinkingBudget(opts.thinking);
+	if (claudeThinking !== null) {
+		args.push("--thinking", claudeThinking);
 	}
 	args.push("--output-format", "stream-json");
+	args.push("--verbose"); // claude requires --verbose with --print + stream-json
 	args.push("--append-system-prompt", `@${opts.systemPromptFile}`);
 	return args;
 }
