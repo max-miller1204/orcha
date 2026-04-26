@@ -12,16 +12,30 @@
  */
 
 import { promises as fs } from "node:fs";
+import * as path from "node:path";
 import React, { useEffect, useMemo, useState } from "react";
 import { Box, render, Text, useApp, useInput } from "ink";
 import { displayPopup } from "../runtime/tmux.js";
 import {
 	batchEventsPath,
 	batchStatePath,
+	mailboxDir,
+	mailboxEventsPath,
+	mailboxInboxDir,
 	readBatchState,
 	readTopLevelState,
 } from "../state/store.js";
 import type { BatchState, TaskState, WorkerEvent } from "../types.js";
+
+interface MailEventLine {
+	type: string;
+	id?: string;
+	from?: string;
+	to?: string;
+	messageType?: string;
+	ts?: number;
+	contentPreview?: string;
+}
 
 interface ParsedArgs {
 	batch?: string;
@@ -102,6 +116,8 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 	const [activeReviewByTask, setActiveReviewByTask] = useState<
 		Record<string, string | null>
 	>({});
+	const [mailEvents, setMailEvents] = useState<MailEventLine[]>([]);
+	const [inboxCounts, setInboxCounts] = useState<Record<string, number>>({});
 	const [selectedIdx, setSelectedIdx] = useState(0);
 	const [status, setStatus] = useState<string>("");
 
@@ -186,6 +202,114 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 		};
 	}, [projectRoot, batchId]);
 
+	useEffect(() => {
+		let cancelled = false;
+		let pos = 0;
+		let buf = "";
+		const eventsPath = mailboxEventsPath(projectRoot, batchId);
+
+		async function tick() {
+			if (cancelled) return;
+			try {
+				const stat = await fs.stat(eventsPath).catch(() => null);
+				if (!stat) return;
+				if (stat.size < pos) {
+					pos = 0;
+					buf = "";
+					if (!cancelled) setMailEvents([]);
+				}
+				if (stat.size <= pos) return;
+				const fh = await fs.open(eventsPath, "r");
+				try {
+					const len = stat.size - pos;
+					const buffer = Buffer.alloc(len);
+					await fh.read(buffer, 0, len, pos);
+					pos = stat.size;
+					buf += buffer.toString("utf8");
+				} finally {
+					await fh.close();
+				}
+				const lines = buf.split("\n");
+				buf = lines.pop() ?? "";
+				const fresh: MailEventLine[] = [];
+				for (const line of lines) {
+					if (!line) continue;
+					try {
+						fresh.push(JSON.parse(line) as MailEventLine);
+					} catch {
+						/* skip malformed line */
+					}
+				}
+				if (!cancelled && fresh.length > 0) {
+					setMailEvents((prev) => [...prev, ...fresh].slice(-10));
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+
+		void tick();
+		const id = setInterval(tick, 1000);
+		return () => {
+			cancelled = true;
+			clearInterval(id);
+		};
+	}, [projectRoot, batchId]);
+
+	useEffect(() => {
+		let cancelled = false;
+		const taskIds = Object.keys(batchState?.taskStates ?? {});
+		if (taskIds.length === 0) return;
+
+		async function poll() {
+			const counts: Record<string, number> = {};
+			const broadcastInbox = path.join(mailboxDir(projectRoot, batchId), "_broadcast", "inbox");
+			let broadcastIds: string[] = [];
+			try {
+				const entries = await fs.readdir(broadcastInbox);
+				broadcastIds = entries
+					.filter((n) => n.endsWith(".msg.json") && !n.endsWith(".tmp"))
+					.map((n) => n.replace(/\.msg\.json$/, ""));
+			} catch {
+				/* no broadcasts yet */
+			}
+			for (const id of taskIds) {
+				let direct = 0;
+				try {
+					const entries = await fs.readdir(mailboxInboxDir(projectRoot, batchId, id));
+					direct = entries.filter(
+						(n) => n.endsWith(".msg.json") && !n.endsWith(".tmp"),
+					).length;
+				} catch {
+					/* no inbox yet */
+				}
+				let pendingBroadcast = 0;
+				if (broadcastIds.length > 0) {
+					let acked = new Set<string>();
+					try {
+						const raw = await fs.readFile(
+							path.join(mailboxDir(projectRoot, batchId), "_broadcast", "ack", `${id}.ndjson`),
+							"utf8",
+						);
+						acked = new Set(raw.split("\n").map((s) => s.trim()).filter(Boolean));
+					} catch {
+						/* nothing acked yet */
+					}
+					pendingBroadcast = broadcastIds.filter((bid) => !acked.has(bid)).length;
+				}
+				counts[id] = direct + pendingBroadcast;
+			}
+			if (!cancelled) setInboxCounts(counts);
+		}
+
+		void poll();
+		const id = setInterval(poll, 1000);
+		return () => {
+			cancelled = true;
+			clearInterval(id);
+		};
+	}, [projectRoot, batchId, batchState]);
+
 	const tasks: TaskState[] = useMemo(() => {
 		if (!batchState) return [];
 		return Object.values(batchState.taskStates).sort((a, b) => {
@@ -245,6 +369,7 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 					{pad("ID", 8)}
 					{pad("ROLE", 11)}
 					{pad("STATE", 11)}
+					{pad("📬", 4)}
 					LAST
 				</Text>
 			</Box>
@@ -257,7 +382,9 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 					const ev = eventsByTask[t.id];
 					const last = ev?.text ?? t.lastEvent ?? "";
 					const selected = i === selectedIdx;
-					const text = `${pad(t.id, 8)}${pad(t.role, 11)}${pad(t.state, 11)}${last}`;
+					const inbox = inboxCounts[t.id] ?? 0;
+					const inboxCell = inbox > 0 ? String(inbox) : "·";
+					const text = `${pad(t.id, 8)}${pad(t.role, 11)}${pad(t.state, 11)}${pad(inboxCell, 4)}${last}`;
 					const activeReview = activeReviewByTask[t.id];
 					return (
 						<Box key={t.id} flexDirection="column">
@@ -278,6 +405,22 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 				})
 			)}
 			<Box marginTop={1}>
+				<Text bold>Messages</Text>
+			</Box>
+			{mailEvents.length === 0 ? (
+				<Box>
+					<Text dimColor>(no mail yet)</Text>
+				</Box>
+			) : (
+				mailEvents.slice(-10).map((m, i) => (
+					<Box key={`${m.id ?? i}-${m.ts ?? i}`}>
+						<Text dimColor wrap="truncate">
+							{formatMailLine(m)}
+						</Text>
+					</Box>
+				))
+			)}
+			<Box marginTop={1}>
 				<Text dimColor>↑/↓ select · enter: open pane · q: quit</Text>
 			</Box>
 			{status ? (
@@ -289,6 +432,16 @@ function Dashboard({ projectRoot, batchId }: DashboardProps) {
 			) : null}
 		</Box>
 	);
+}
+
+function formatMailLine(ev: MailEventLine): string {
+	const ts = typeof ev.ts === "number" ? new Date(ev.ts).toISOString().slice(11, 19) : "—";
+	const from = ev.from ?? "?";
+	const to = ev.to ?? "?";
+	const mtype = ev.messageType ?? "";
+	const preview = ev.contentPreview ? ev.contentPreview.slice(0, 80) : "";
+	const tail = preview ? ` — ${preview}` : "";
+	return `${ts}  ${from} → ${to}  ${mtype}${tail}`;
 }
 
 function stateColor(s: TaskState["state"]): string | undefined {

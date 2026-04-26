@@ -28,15 +28,20 @@ const els = {
 	taskCounts: $("#task-counts"),
 	dag: $("#dag"),
 	tasksBody: $("#tasks-body"),
+	mailList: $("#mail-list"),
 	connection: $("#connection"),
 };
 
 let currentBatchId = null;
 /** @type {EventSource|null} */
 let eventSource = null;
+/** @type {EventSource|null} */
+let mailEventSource = null;
 /** @type {BatchState|null} */
 let currentState = null;
 let pendingRefresh = false;
+/** @type {Array<{type?:string,id?:string,from?:string,to?:string,messageType?:string,ts?:number,contentPreview?:string}>} */
+let mailEvents = [];
 
 async function fetchJson(url) {
 	const r = await fetch(url, { headers: { Accept: "application/json" } });
@@ -218,6 +223,31 @@ function renderTasks(state) {
 	}
 }
 
+function renderMail() {
+	if (!els.mailList) return;
+	els.mailList.innerHTML = "";
+	if (mailEvents.length === 0) {
+		const li = document.createElement("li");
+		li.className = "empty";
+		li.textContent = "no mail yet";
+		els.mailList.appendChild(li);
+		return;
+	}
+	for (const m of mailEvents.slice(-10)) {
+		const li = document.createElement("li");
+		li.className = "mail-line";
+		const ts = typeof m.ts === "number" ? new Date(m.ts).toISOString().slice(11, 19) : "—";
+		const preview = (m.contentPreview ?? "").slice(0, 80);
+		li.innerHTML = `
+			<span class="mail-ts">${escapeHtml(ts)}</span>
+			<span class="mail-route">${escapeHtml(m.from ?? "?")} → ${escapeHtml(m.to ?? "?")}</span>
+			<span class="mail-mtype">${escapeHtml(m.messageType ?? "")}</span>
+			<span class="mail-preview" title="${escapeAttr(preview)}">${escapeHtml(preview)}</span>
+		`;
+		els.mailList.appendChild(li);
+	}
+}
+
 function escapeHtml(s) {
 	return String(s ?? "").replace(/[&<>"']/g, (c) =>
 		({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
@@ -293,11 +323,33 @@ function connectEvents(batchId) {
 	};
 }
 
+function connectMailEvents(batchId) {
+	if (mailEventSource) {
+		mailEventSource.close();
+		mailEventSource = null;
+	}
+	mailEvents = [];
+	renderMail();
+	const es = new EventSource(`/api/batches/${encodeURIComponent(batchId)}/mail/events`);
+	mailEventSource = es;
+	es.onmessage = (msg) => {
+		try {
+			const ev = JSON.parse(msg.data);
+			mailEvents.push(ev);
+			if (mailEvents.length > 200) mailEvents = mailEvents.slice(-200);
+			renderMail();
+		} catch (err) {
+			console.warn("bad mail event", err);
+		}
+	};
+}
+
 async function selectBatch(id) {
 	if (!id) return;
 	currentBatchId = id;
 	await refreshState(id);
 	connectEvents(id);
+	connectMailEvents(id);
 	for (const li of els.historyList.querySelectorAll("li")) {
 		li.classList.toggle("active", li.dataset.id === id);
 	}

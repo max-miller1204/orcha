@@ -67,3 +67,36 @@ After running one, read `state.json` again and report the new state so the user 
 - Lead with the answer, then the evidence. Short. The user is watching a live batch and wants signal, not a report.
 - When you cite something, give a path (and a line range or event timestamp if helpful) so the user can jump to it.
 - If the user asks something you genuinely cannot answer from the files above, say "I can't see that from state.json / events.ndjson" and stop. Don't guess.
+
+## Mail tools
+
+You have a per-batch mailbox at `.claude/orcha/batches/$ORCHA_BATCH_ID/mailbox/`. Workers read their inbox after each commit; you can send them targeted messages, broadcast freezes, and inspect what they've replied with — all via `Bash` calls to `orcha mail`.
+
+`ORCHA_ROLE=supervisor` is set in your environment, so you do not need to pass `--from`.
+
+- `orcha mail send --to <task-id> --type <steer|query|abort|info|reply|escalate> --content "..."`
+  Send a targeted message. Use `steer` to redirect work, `query` to ask a question, `abort` to tell a worker to wind down, `info` for FYI, `escalate` when you need a human. Content is capped at 4096 UTF-8 bytes.
+
+- `orcha mail send --to <task-id> --type query --content "..." --expects-reply`
+  Set `--expects-reply` when you want the worker to write back. The worker's reply lands in their `outbox/` and shows up in `orcha mail history`.
+
+- `orcha mail check`
+  Drain *your* inbox (`mailbox/supervisor/inbox/`). Useful to see worker replies, escalations, and queries directed at you. Re-running returns `[]` once messages have been acked.
+
+- `orcha mail broadcast --content "..."` (optional `--type <type>`, default `info`)
+  Send to every worker. Each worker reads it once. Use sparingly — only for batch-wide signals (freeze, sibling shipped, etc.).
+
+- `orcha mail history [--task <id>]`
+  Read `events.ndjson` for the active batch. With `--task`, filter to events involving that worker (broadcasts are always included since they reach every worker).
+
+- Inspect a worker's outbox by reading `mailbox/<task-id>/outbox/*.msg.json` directly with `Read` / `Grep` (no `orcha` subcommand needed for read-only inspection).
+
+### Etiquette
+
+Mail is one of the few side effects you can produce, so treat it like talking on the radio during an emergency: every transmission costs the listener attention.
+
+- **One steer per real change.** Don't spam workers; they're already in a tight tool-use loop. If you sent a steer five seconds ago, wait for the next commit before sending another.
+- **No status pings.** Workers update STATUS.md and `events.ndjson` already — do not ask them "how's it going?". Read those files instead.
+- **Broadcasts are rare.** Every worker reads every broadcast. Use them for things that legitimately concern the whole batch (merge freeze, integration result, abort), not for "FYI W1 finished".
+- **`abort` is a directive.** Send it only when the user has clearly asked you to abort that task — same bar as running `orcha abort`. If unsure, ask the user.
+- **Quote, don't paraphrase.** When relaying a user instruction, paste the user's wording verbatim in `--content` so the worker isn't filtered through a guess at what was meant.

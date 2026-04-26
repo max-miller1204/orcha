@@ -18,6 +18,7 @@ import {
 	batchEventsPath,
 	batchesDir,
 	configExists,
+	mailboxEventsPath,
 	readBatchState,
 	readConfig,
 	readTopLevelState,
@@ -118,15 +119,14 @@ function sseHeaders(res: Response): void {
 }
 
 /**
- * Stream the events.ndjson tail to a single client. On connect, replay every
- * existing line (offset 0). Then poll the file at ~500ms cadence so new
- * appends propagate to the open browser tab within the done-when budget
+ * Stream an append-only ndjson file's tail to a single SSE client. On connect,
+ * replay every existing line (offset 0). Then poll the file at ~500ms cadence
+ * so new appends propagate to the open browser tab within the done-when budget
  * (~1 second). `fs.watch` is intentionally not used: appendFile change events
  * are unreliable across platforms and the polling approach is simpler.
  */
-async function streamEvents(req: Request, res: Response, projectRoot: string, batchId: string) {
+async function streamFileTail(req: Request, res: Response, file: string, label: string) {
 	sseHeaders(res);
-	const file = batchEventsPath(projectRoot, batchId);
 	let position = 0;
 	let buffer = "";
 	let closed = false;
@@ -156,7 +156,7 @@ async function streamEvents(req: Request, res: Response, projectRoot: string, ba
 			}
 		} catch (err: unknown) {
 			if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
-				console.error("[orcha web] SSE pump error:", err);
+				console.error(`[orcha web] SSE pump error (${label}):`, err);
 			}
 		} finally {
 			await handle?.close().catch(() => {});
@@ -177,6 +177,19 @@ async function streamEvents(req: Request, res: Response, projectRoot: string, ba
 		clearInterval(heartbeat);
 		res.end();
 	});
+}
+
+async function streamEvents(req: Request, res: Response, projectRoot: string, batchId: string) {
+	await streamFileTail(req, res, batchEventsPath(projectRoot, batchId), `events:${batchId}`);
+}
+
+async function streamMailEvents(
+	req: Request,
+	res: Response,
+	projectRoot: string,
+	batchId: string,
+) {
+	await streamFileTail(req, res, mailboxEventsPath(projectRoot, batchId), `mail:${batchId}`);
 }
 
 export async function runWebDashboard(args: string[]): Promise<number> {
@@ -239,6 +252,10 @@ export async function runWebDashboard(args: string[]): Promise<number> {
 
 	app.get("/api/batches/:id/events", (req, res) => {
 		void streamEvents(req, res, projectRoot, req.params.id);
+	});
+
+	app.get("/api/batches/:id/mail/events", (req, res) => {
+		void streamMailEvents(req, res, projectRoot, req.params.id);
 	});
 
 	return await new Promise<number>((resolve) => {

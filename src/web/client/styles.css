@@ -341,3 +341,49 @@ footer#footer {
 	font-style: italic;
 	padding: 12px;
 }
+
+#mail-section {
+	margin-top: 18px;
+}
+
+.mail-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	max-height: 220px;
+	overflow-y: auto;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--surface);
+	padding: 8px 10px;
+}
+
+.mail-line {
+	display: grid;
+	grid-template-columns: 70px 180px 70px 1fr;
+	gap: 12px;
+	color: var(--text);
+	font-size: 12px;
+}
+
+.mail-ts {
+	color: var(--muted);
+}
+
+.mail-route {
+	color: var(--accent);
+}
+
+.mail-mtype {
+	color: var(--muted);
+}
+
+.mail-preview {
+	color: var(--text);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
