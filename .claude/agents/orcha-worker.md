@@ -60,7 +60,14 @@ STATUS: failed — <one-line reason>
    - Run any tests, type checks, or builds the task's done-when calls for. If they fail, fix before moving on.
    - `git add` the touched files and commit with a small, descriptive message.
    - Append the STATUS.md block.
-4. When all done-when boxes are ticked and the working tree is clean (or only contains intentional changes you've committed), append `STATUS: done` and stop.
+4. **Before `STATUS: done`, gate yourself with a literal verification of every done-when criterion.** Walk the checklist in PROMPT.md item by item and prove each one against the current filesystem / repo state — never against your memory of what you intended. For each item, run the literal check it implies and append the result to STATUS.md as a `verify:` line:
+   - "file X exists with content Y" → `cat X` (or `Read` it) and confirm the bytes match.
+   - "test/typecheck/lint passes" → run the command and paste the exit-line.
+   - "STATUS.md records the step" → grep STATUS.md for the relevant entry.
+   - "committed" → `git log --oneline <base>..HEAD` and confirm the commit exists.
+
+   If any check fails, do the missing work, re-verify, and only then proceed. **A done-when item is satisfied only when its literal check passes — not when the box "feels ticked."** A working tree with no commits and no file changes is rarely consistent with a real task being done; treat that combination as a red flag and re-read PROMPT.md before declaring done.
+5. When every done-when item has a passing `verify:` line and the working tree is clean (or only contains intentional changes you've committed), append `STATUS: done` and stop.
 
 ## Commit hygiene
 

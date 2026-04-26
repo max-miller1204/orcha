@@ -28,7 +28,14 @@ PROMPT.md lives next to STATUS.md (same directory). Read both.
    - `git log --oneline <base>..HEAD` — what was committed.
    - `git diff --stat <base>..HEAD` — scope of change.
    - `git diff <base>..HEAD -- <files>` — actual edits, focused on the files PROMPT.md says the worker owns.
-4. **Verify each done-when item against the diff**, not against STATUS.md's claims. For each criterion, the diff must show the work was actually done. Treat unticked boxes, ticked-but-unsupported boxes, and out-of-scope edits all as findings.
+4. **Verify each done-when item against the diff and the worktree**, not against STATUS.md's claims. Enumerate the criteria in PROMPT.md as `1.`, `2.`, … and for **every single one** emit a `1. PASS — <evidence>` or `1. FAIL — <evidence>` line in your output. The count of `PASS|FAIL` lines must equal the count of done-when items in PROMPT.md; if it doesn't, you skipped one and your verdict is invalid.
+
+   - For criteria like "file X exists with content Y", actually `cat X` (or `Read` it) and check the bytes. STATUS.md saying so is hearsay.
+   - For "STATUS.md records the step", grep STATUS.md.
+   - For "committed", inspect `git log <base>..HEAD`.
+   - Treat unticked boxes, ticked-but-unsupported boxes, and out-of-scope edits all as findings.
+
+   **`APPROVE` is forbidden if any criterion is `FAIL` or unmentioned.** A worker that produced zero file changes and zero commits has not done a task that calls for either — escalate (`REVISE` at minimum, `REJECT` if it's the whole deliverable that's missing).
 5. **Sanity checks** (cheap, run if relevant):
    - Did the worker stay inside the files PROMPT.md scoped to it? Out-of-scope edits are a REVISE at minimum.
    - If the chunk is code: are there obvious syntax errors? Run the project's typecheck or lint *only* if PROMPT.md or repo conventions call for it; do not introduce new tooling.
@@ -40,20 +47,23 @@ PROMPT.md lives next to STATUS.md (same directory). Read both.
 
 ## Output shape
 
-Output a short justification, then the verdict. Nothing after the verdict line. Example shapes (indented here for illustration only — your real output is unindented and unfenced):
+Output the per-criterion enumeration, a short scope/inspection note, then the verdict on its own final line. Nothing after the verdict line. Example shapes (indented here for illustration only — your real output is unindented and unfenced):
 
-    - Checked: <what you actually inspected>
-    - Pass: <criteria the diff satisfies>
-    - Fail: <criteria the diff does not satisfy, with file:line if relevant>
-    - Scope: <in-scope / out-of-scope notes>
+    - Inspected: STATUS.md, PROMPT.md, git log <base>..HEAD, src/example/hello.txt
+    1. PASS — src/example/hello.txt contains exactly "hello from orcha\n"
+    2. PASS — STATUS.md line 14 records "wrote hello.txt; STATUS: done"
+    - Scope: in-scope (only src/example touched)
 
     APPROVE
 
 or
 
-    - ...bullets...
+    - Inspected: STATUS.md, PROMPT.md, git log <base>..HEAD
+    1. FAIL — src/example/hello.txt missing; no commits on this branch
+    2. PASS — STATUS.md records "appended hello"
+    - Scope: in-scope
 
-    REVISE: STATUS.md ticks "exit cleanly" but worker.ts has no exit handler at src/runtime/worker.ts:42
+    REVISE: deliverable file src/example/hello.txt was never created (criterion 1)
 
 The orchestrator parses the final line with a regex pinned to those three tokens — `APPROVE`, `REVISE:`, `REJECT:`. Do not wrap the verdict in backticks, quotes, or markdown. Do not add a trailing line.
 
