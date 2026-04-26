@@ -1,3 +1,9 @@
+# STATUS — Wave 6 (per-chunk reports)
+
+Each chunk wrote its own done-when matrix into this file. Both are preserved verbatim below; Wave 7 polish should reconcile and trim to a single batch-level summary.
+
+---
+
 # STATUS — Wave 6 (polyrepo dispatch)
 
 Branch: `swarm/orcha-wave-6-polyrepo`
@@ -55,3 +61,68 @@ No locked Wave-5 contracts touched: `DEFAULT_REPO_NAME`, `repoOf`, `validateNoCr
 - [x] v1 EXAMPLE-001 dry-run is byte-identical to pre-change baseline.
 - [x] 2-repo `orcha integrate` FF-merges both repos in one invocation; v1 single-repo state file still works.
 - [x] No locked Wave-5 contract touched. No file owned by a sibling chunk touched.
+
+---
+
+# STATUS — Wave 6 leaf `auto-integrate`
+
+Branch: `swarm/orcha-wave-6-auto-integrate`
+Worktree: `/Users/max/orcha--swarm/orcha-wave-6-auto-integrate`
+Smoke fixtures: `/tmp/auto-int-smoke`, `/tmp/auto-int-conflict`, `/tmp/auto-int-merge`, `/tmp/auto-int-rebase`, `/tmp/auto-int-pr`, `/tmp/auto-int-v1`
+
+## Scope
+
+Filled in the four real `IntegrationMode` paths inside `integrateBatch` (Wave 5 stub) and wired the engine's terminal hook so a batch with `config.integration.mode !== 'manual'` auto-integrates back into base at completion. Manual mode keeps working exactly as v1.
+
+## Done-when matrix
+
+| # | Step | Result | Notes |
+|---|------|--------|-------|
+| 1 | `integrateBatch` no longer throws `NotImplementedError` for any mode; all four execute real git commands. | ✓ | `manual` short-circuits with the Wave 5 success detail; `ff-only`/`merge`/`rebase`/`pr` run real per-repo git via `execFile`. `NotImplementedError` removed (no caller). |
+| 2 | `npx tsc --noEmit` clean. | ✓ | |
+| 3 | `npx biome lint src bin` clean. | ✓ | 23 files checked. |
+| 4 | Single-repo ff-only smoke: `main` advances to orch HEAD, `result: 'ok'`. | ✓ | `/tmp/auto-int-smoke` — hand-authored `state.json` + `batches/batch-test/state.json` with `repos.default`. `tsx` invoked `integrateBatch("batch-test", "ff-only")` directly. `main` and `orcha/batch-test` ended at the same SHA. |
+| 5 | Conflict regression: divergent commits → `result: 'conflict'`, orch branch alive, working tree clean. | ✓ | `/tmp/auto-int-conflict` — main + orch each edit `a.txt` post-batch-start. Result: `conflict`, both branches preserved at original SHAs, no `MERGE_HEAD` left behind. |
+| 6 | Engine terminal hook fires only when `config.integration.mode !== 'manual'`. Manual configs behave exactly as v1. | ⚠ code-walk | Conditional in `src/engine/orchestrator.ts` (post-loop, post-`writeBatchState`): `if (exitCode === 0 && integrationMode !== 'manual')`. On the manual default the hook is skipped entirely; v1 batches lack `config.integration` and fall through `?? 'manual'`. Live verification needs `orcha run` end-to-end (Claude API budget) — same hand-off pattern as Wave 4 step 7. |
+| 7 | `orcha integrate --mode merge` creates a merge commit. | ✓ | `/tmp/auto-int-merge` — main + orch on disjoint files. CLI `--mode merge` produced merge commit `orcha batch batch-m` with two parents (visible in `git log --graph`). |
+| 8 | `orcha integrate --mode rebase` produces linear history. | ✓ | `/tmp/auto-int-rebase` — same fixture, `--mode rebase`. Final history is a single line: `orch adds b → main adds c → initial`. |
+| 9 | `--mode pr` happy path: opens a PR, captures URL in `integrationState.detail`. | ⚠ code-walk | Cannot smoke without a real GitHub remote and a throwaway repo. `prOne` runs `gh --version` → `gh auth status` → `git push` → `gh pr create --base <prBase> --head <orchBranch> --title "orcha batch <id>" --body "..."`. The last line of `gh pr create` stdout (the PR URL) lands in `IntegrateResult.detail`. To smoke: point a fixture at a real `origin`, ensure `gh auth status` is happy, run `--mode pr`, check `gh pr list`. |
+| 10 | `--mode pr` with `gh` missing: `result: 'failed'` with install-and-login message. | ✓ | `/tmp/auto-int-pr` with `PATH=/usr/bin:/bin` (excluding `/opt/homebrew/bin`). Got `result: failed` with detail `gh not found — install GitHub CLI (https://cli.github.com) and run \`gh auth login\``. |
+| 11 | `.claude/commands/orch-integrate.md` documents `--mode`. | ✓ | Updated body and `argument-hint`; passes `$ARGUMENTS` through so users can append `--mode pr` etc. |
+
+Legend: ✓ smoked end-to-end · ⚠ partial / code-walk only · ✗ failed
+
+## Implementation summary
+
+### `src/engine/integrate.ts`
+
+- Replaced the Wave 5 stub. Manual mode preserved verbatim. Added `ffOnlyOne`, `mergeOne`, `rebaseOne`, `prOne` helpers, an `aggregate` step that promotes any per-repo `failed` to overall `failed` and any per-repo `conflict` (with no `failed`) to overall `conflict`.
+- `IntegrateOptions.batchState` retyped from `any` to `BatchState` (per CHUNK note 7).
+- `resolveRepos` falls back to a single implicit `default` repo at `projectRoot` (path, `config.repos?.default?.defaultBranch ?? "main"`, `orcha/<batchId>`) when `batchState.repos` is undefined or empty — covers v1 batches and matches the locked-interface contract from CHUNK §"Interfaces with other chunks".
+- All git commands use `execFile("git", ["-C", path, ...])`; `gh` invocations use `execFile("gh", [...])` with `--title`/`--body` flags (no shell concat, no stdin) per CHUNK note 9.
+- `cleanGitStderr` strips `hint:` advisory lines from stderr before stuffing it into `IntegrateResult.detail` so the dashboard sees a one-line message.
+- Dropped the now-dead `NotImplementedError` export.
+
+### `src/engine/orchestrator.ts`
+
+- Added a terminal hook after the dispatch loop's `finally` block. Fires only when `exitCode === 0` and `config.integration?.mode ?? 'manual' !== 'manual'`. Calls `integrateBatch(batchId, mode, { projectRoot, batchState: state, remote, prBase })`.
+- Writes `IntegrationState = { mode, attemptedAt, result, detail }` onto `state.integrationState` and persists via `writeBatchState`. If `integrateBatch` throws, captures the error message into `result: 'failed'` so the orch branch survives for manual recovery (per CHUNK note 6).
+- The hook runs in a non-adjacent region from the `ensureLaneWorktree` block owned by the polyrepo sibling — only the `runOrchestrator` tail and one new import were touched.
+
+### `src/cli/integrate.ts`
+
+- Added `--mode <ff-only|merge|rebase|pr>` flag parsed alongside `--batch` and `--rebase`. Invalid values exit 2 with a clear error.
+- When `--mode` is set, routes through `integrateBatch` (`runViaIntegrateBatch`); otherwise the v1 single-repo FF/rebase code path is preserved verbatim. `--rebase` continues to work as the v1 alias.
+- Help text updated.
+
+### `.claude/commands/orch-integrate.md`
+
+- `argument-hint` updated to `[--mode ff-only|merge|rebase|pr]`.
+- Body explains v1 default, `--rebase` alias, and the v2 `--mode` path that iterates configured repos.
+- Now passes `$ARGUMENTS` to the `orcha integrate` invocation.
+
+## Open items / hand-off
+
+- **Step 6 (terminal hook live verification)** and **step 9 (`--mode pr` happy path)** are documented as code-walk only. Both require resources outside this leaf's reach (Claude API budget for a live `orcha run`; a real GitHub remote for PR creation).
+- A reviewer can verify step 6 by reading the `runOrchestrator` tail block: the hook is gated on `exitCode === 0 && integrationMode !== 'manual'`, both branches eventually persist via `writeBatchState`, and any thrown error is caught so the orch branch is never deleted on failure.
+- Per CHUNK ground rule 4, this branch is committed but not pushed and not folded — coordinator session will run `gwc swarm/orcha-wave-6-auto-integrate`.
