@@ -419,6 +419,7 @@ async function ensureLaneWorktree(
 	repoPath: string,
 	lane: number,
 	orchBranch: string,
+	role: TaskRole,
 ): Promise<{ worktree: string; laneBranch: string }> {
 	const worktree = laneWorktreeDirForRepo(projectRoot, repoName, lane);
 	const laneBranch = `${orchBranch}-lane-${lane}`;
@@ -431,15 +432,23 @@ async function ensureLaneWorktree(
 			await git(repoPath, ["branch", laneBranch, orchBranch]);
 		}
 		await git(repoPath, ["worktree", "add", worktree, laneBranch]);
-	} else {
-		// Lane being reused across waves — fast-forward the lane branch to the
-		// current orch HEAD so the next task starts from up-to-date state.
-		try {
-			await git(worktree, ["checkout", laneBranch]);
-			await git(worktree, ["reset", "--hard", orchBranch]);
-		} catch {
-			// best-effort; if reset fails the worker will see whatever's there
-		}
+		return { worktree, laneBranch };
+	}
+
+	// Lane worktree already registered. Reset semantics depend on role:
+	//   - worker: this is the start of a new task on this lane (cross-wave
+	//     reuse, or a stale leftover from a prior batch). Ensure the lane
+	//     branch exists, check it out, and fast-forward to the current orch
+	//     HEAD so the worker starts from up-to-date state.
+	//   - reviewer / merger: they observe what the worker left. Resetting
+	//     here would nuke the worker's commits before they can be reviewed
+	//     or merged. Do not touch the worktree's branch state.
+	if (!(await branchExists(repoPath, laneBranch))) {
+		await git(repoPath, ["branch", laneBranch, orchBranch]);
+	}
+	if (role === "worker") {
+		await git(worktree, ["checkout", laneBranch]);
+		await git(worktree, ["reset", "--hard", orchBranch]);
 	}
 	return { worktree, laneBranch };
 }
@@ -479,6 +488,7 @@ async function buildRolePrompt(
 	role: TaskRole,
 	packet: TaskPacket,
 	worktree: string,
+	branches?: { orchBranch: string; laneBranch: string },
 ): Promise<string> {
 	if (role === "worker") {
 		return await fs.readFile(packet.promptPath, "utf8");
@@ -491,10 +501,13 @@ async function buildRolePrompt(
 			"Review the worker's output per your system prompt and emit APPROVE / REVISE / REJECT.",
 		].join("\n");
 	}
-	// merger
+	// merger — system prompt requires the branch names verbatim ("never invent or derive them")
+	if (!branches) throw new Error("buildRolePrompt: merger needs branches");
 	return [
 		`Task id: ${packet.id}`,
 		`Worktree: ${worktree}`,
+		`Orch branch: ${branches.orchBranch}`,
+		`Lane branch: ${branches.laneBranch}`,
 		"Merge this lane back onto the orch branch per your system prompt.",
 	].join("\n");
 }
@@ -516,15 +529,19 @@ async function runRole(role: TaskRole, taskId: string, ctx: DispatchCtx): Promis
 	if (!repoState) throw new Error(`runRole: missing batchState.repos[${repoName}]`);
 
 	const lane = ctx.state.laneAssignments[taskId] ?? 0;
-	const { worktree } = await ensureLaneWorktree(
+	const { worktree, laneBranch } = await ensureLaneWorktree(
 		ctx.projectRoot,
 		repoName,
 		repo.path,
 		lane,
 		repoState.orchBranch,
+		role,
 	);
 	const systemPromptFile = await resolveSystemPromptFile(ctx.projectRoot, role);
-	const prompt = await buildRolePrompt(role, packet, worktree);
+	const prompt = await buildRolePrompt(role, packet, worktree, {
+		orchBranch: repoState.orchBranch,
+		laneBranch,
+	});
 
 	const logDir = path.join(batchDir(ctx.projectRoot, ctx.batchId), "logs", taskId);
 	await fs.mkdir(logDir, { recursive: true });
@@ -611,8 +628,43 @@ async function runRole(role: TaskRole, taskId: string, ctx: DispatchCtx): Promis
 
 	if (role === "reviewer") verdict = parseReviewerVerdict(collectedText);
 
-	const ok = !killed && exitCode === 0 && (role !== "reviewer" || verdict === "APPROVE");
+	// claude -p doesn't propagate "exit 1" from a model's Bash calls — its own
+	// exit code reflects only whether the API call completed. For the merger
+	// (and worker), the contract is the last `STATUS:` line in STATUS.md.
+	let statusFailed = false;
+	if ((role === "merger" || role === "worker") && exitCode === 0) {
+		statusFailed = await statusReportsFailure(packet.statusPath, role);
+	}
+
+	const ok =
+		!killed &&
+		exitCode === 0 &&
+		!statusFailed &&
+		(role !== "reviewer" || verdict === "APPROVE");
 	return { ok, verdict, exitCode };
+}
+
+async function statusReportsFailure(statusPath: string, role: TaskRole): Promise<boolean> {
+	let text: string;
+	try {
+		text = await fs.readFile(statusPath, "utf8");
+	} catch {
+		return false;
+	}
+	// Find the last STATUS: line and decide. Worker's success marker is
+	// "STATUS: done"; merger's is "STATUS: merged → <branch>". Anything
+	// matching "STATUS: failed", "STATUS: <role>_failed", or
+	// "STATUS: merge_conflict" is the failure signal the role wrote on its way
+	// out. Absent / unrecognized → don't override exitCode.
+	const matches = text.match(/^STATUS:.*$/gm);
+	if (!matches || matches.length === 0) return false;
+	const last = matches[matches.length - 1].trim();
+	if (last === "STATUS: done") return false;
+	if (last.startsWith("STATUS: merged")) return false;
+	if (last.startsWith("STATUS: failed")) return true;
+	if (last.startsWith(`STATUS: ${role}_failed`)) return true;
+	if (last.startsWith("STATUS: merge_conflict")) return true;
+	return false;
 }
 
 async function runTask(taskId: string, ctx: DispatchCtx): Promise<void> {
