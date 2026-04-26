@@ -46,7 +46,7 @@ cp -r ~/orcha--swarm/orcha-wave-7-integration/.claude/orcha/example/POLY-* .clau
 }
 ```
 
-**Run.**
+**Run (dry-run plan).**
 
 ```bash
 node $ORCHA run --dry-run \
@@ -76,12 +76,55 @@ orcha run: task "POLY-003" (repo "a") depends on "POLY-002" (repo "b") — cross
 exit=1
 ```
 
-Live `orcha run` (worker → reviewer → merger across both repos, manual
-`orcha integrate` merging each) is the same code path Wave 6's `polyrepo`
-leaf established with `[a]` / `[b]` log prefixing; not re-spawned here for
-Claude-budget reasons.
+**2-repo `orcha integrate` smoke (no Claude budget required).** Built a
+`/tmp/v7-poly-int-{a,b}` pair where each repo has its own `main` and
+`orcha/batch-poly` branch with one commit ahead. Hand-authored
+`batches/batch-poly/state.json` carries the locked `repos` shape:
 
-**Result: PASS at fixture level (live re-spawn deferred per Wave-4 pattern).**
+```jsonc
+{
+  "repos": {
+    "a": {"path": "/private/tmp/v7-poly-int-a", "baseBranch": "main", "orchBranch": "orcha/batch-poly"},
+    "b": {"path": "/private/tmp/v7-poly-int-b", "baseBranch": "main", "orchBranch": "orcha/batch-poly"}
+  }
+}
+```
+
+Single `orcha integrate` (run from repo `a`) iterated both repos and
+FF-merged each:
+
+```
+$ node $ORCHA integrate
+orcha integrate: [a] orcha/batch-poly → main (ff-only)
+orcha integrate: [a] main now at 055fd99
+orcha integrate: [b] orcha/batch-poly → main (ff-only)
+orcha integrate: [b] main now at 725698d
+exit=0
+
+$ git -C /tmp/v7-poly-int-a log --oneline main
+055fd99 poly-001 work
+0b67cd8 a init
+
+$ git -C /tmp/v7-poly-int-b log --oneline main
+725698d poly-002 work
+378e070 b init
+
+$ ls /tmp/v7-poly-int-{a,b}/poly-00*.txt
+/tmp/v7-poly-int-a/poly-001.txt
+/tmp/v7-poly-int-b/poly-002.txt
+```
+
+The `[a]` / `[b]` log prefixes are the v2 polyrepo iteration in
+`src/cli/integrate.ts`; both repos' `main` advanced to their orch HEAD;
+the per-repo work artifacts are in the right repos.
+
+Live `orcha run` (worker → reviewer → merger spawning real `claude -p`
+across both repos) is not exercised here for Claude-budget reasons —
+same hand-off pattern as Wave 4 / Wave 6.
+
+**Result: PASS — dry-run dispatch plan, cross-repo dep rejection, and
+2-repo `orcha integrate` all verified end-to-end on this branch. Live
+`orcha run` deferred.**
 
 ## Step 2 — Auto-integrate ff-only (PASS)
 
